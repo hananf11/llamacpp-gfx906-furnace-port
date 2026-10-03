@@ -336,6 +336,7 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml)
 llama_build(test-repack-bench.cpp)
+llama_build_and_test(test-repack-host.cpp)
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
