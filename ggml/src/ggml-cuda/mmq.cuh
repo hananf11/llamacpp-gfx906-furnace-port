@@ -1046,8 +1046,9 @@ static __global__ void mul_mat_q(
         const int wt = tmp2.x;
         const int zt = tmp2.y;
         // Block order: the fused path puts the column tiles innermost (blocks running together share the weight tile in L2,
-        // which suits NVIDIA). Every other launch keeps the original order, row tiles innermost: upstream #29948 swapped it
-        // for all non-stream-k MMQ and that cost ~40% prefill on gfx906 (Gemma-4 Q4_0, bisected).
+        // which suits NVIDIA). Every other launch keeps the original order, row tiles innermost. Upstream #29948 swapped the order
+        // for all non-stream-k MMQ; that commit was bisected as the one that cut Gemma-4 Q4_0 prefill ~40% on gfx906. Restoring
+        // the old order here took Gemma pp512 from ~847 to ~1476 tok/s on the MI50 (180 W, llama-bench, 2 passes, 2026-10-28).
         const int jt = has_fusion ? blockIdx.x : blockIdx.y;
         const int it = has_fusion ? blockIdx.y : blockIdx.x;
 
