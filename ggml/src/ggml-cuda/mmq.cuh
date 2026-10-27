@@ -1045,8 +1045,11 @@ static __global__ void mul_mat_q(
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
         const int zt = tmp2.y;
-        const int jt = blockIdx.x;
-        const int it = blockIdx.y;
+        // Block order: the fused path puts the column tiles innermost (blocks running together share the weight tile in L2,
+        // which suits NVIDIA). Every other launch keeps the original order, row tiles innermost: upstream #29948 swapped it
+        // for all non-stream-k MMQ and that cost ~40% prefill on gfx906 (Gemma-4 Q4_0, bisected).
+        const int jt = has_fusion ? blockIdx.x : blockIdx.y;
+        const int it = has_fusion ? blockIdx.y : blockIdx.x;
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -1467,8 +1470,9 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int nty  = (args.nrows_x   + I_dst - 1) / I_dst;
     const int ntx  = (args.ncols_max + config.J - 1) / config.J;
     const int ntzw = args.nchannels_y * args.nsamples_y;
-    // Column tiles innermost so that the concurrently running blocks share the same tile of x and read it from L2.
-    const dim3 block_nums_xy_tiling(ntx, nty, ntzw);
+    // Fused path: column tiles innermost so that the concurrently running blocks share the same tile of x and read it from L2.
+    // Everything else: row tiles innermost, as before #29948 (see mul_mat_q).
+    const dim3 block_nums_xy_tiling = has_fusion ? dim3(ntx, nty, ntzw) : dim3(nty, ntx, ntzw);
 
     GGML_ASSERT(args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(args.nsamples_y  % args.nsamples_x  == 0);
@@ -1483,7 +1487,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
     if (has_fusion || !config.stream_k) {
-        GGML_ASSERT(nty <= 65535); // gridDim.y limit
+        GGML_ASSERT((has_fusion ? nty : ntx) <= 65535); // gridDim.y limit: row tiles when fused, column tiles otherwise
         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale, args.fusion.glu_op, args.fusion.glu_limit,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
