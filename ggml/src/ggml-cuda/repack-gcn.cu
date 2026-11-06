@@ -2943,7 +2943,12 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
     const uint32_t * ddp = reinterpret_cast<const uint32_t *>(
         wbase + (size_t) ne1 * nsp * 16 + (size_t) ne1 * nsp * 2);
 
-    __shared__ uint4      sW [MMQ_RP_BM][MMQ_RP_BK + 1];     // packed nibbles
+    // Dense path (mi50-perf): nibbles are split to int8 words once at LDS staging (sW = low nibbles = weights 0..15,
+    // sWh = high nibbles = weights 16..31) instead of in every inner-loop iteration, which is repeated by all 16 token
+    // columns of a row. +5 % on Swift's 5120x17408 Q4_K GEMM (pp512). MUL_MAT_ID keeps the packed layout.
+    constexpr bool PRE = !HAS_IDS;
+    __shared__ uint4      sW [MMQ_RP_BM][MMQ_RP_BK + 1];     // packed nibbles (PRE: low nibbles)
+    __shared__ uint4      sWh[PRE ? MMQ_RP_BM : 1][MMQ_RP_BK + 1]; // PRE: high nibbles
     __shared__ float2     sWs[MMQ_RP_BM][MMQ_RP_BK + 1];     // (dsc, deff)
     __shared__ mmq_x8 sX [(16 * TN_)][MMQ_RP_BK + 1]; // int8 activations
 
@@ -2974,7 +2979,18 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
             const uint32_t wrow = row0 + lr;
             const uint32_t sb   = sb0 + lk;
             if (wrow < ne1 && sb < n_sub) {
-                sW[lr][lk] = nib[(size_t) wrow * nsp + sb];
+                const uint4 qn = nib[(size_t) wrow * nsp + sb];
+                if constexpr (PRE) {
+                    uint4 lo, hi;
+                    lo.x = qn.x & 0x0F0F0F0Fu; hi.x = (qn.x >> 4) & 0x0F0F0F0Fu;
+                    lo.y = qn.y & 0x0F0F0F0Fu; hi.y = (qn.y >> 4) & 0x0F0F0F0Fu;
+                    lo.z = qn.z & 0x0F0F0F0Fu; hi.z = (qn.z >> 4) & 0x0F0F0F0Fu;
+                    lo.w = qn.w & 0x0F0F0F0Fu; hi.w = (qn.w >> 4) & 0x0F0F0F0Fu;
+                    sW[lr][lk]  = lo;
+                    sWh[lr][lk] = hi;
+                } else {
+                    sW[lr][lk] = qn;
+                }
                 const uint16_t sm = smp[(size_t) wrow * nsp + sb];
                 const uint32_t dd = ddp[(size_t) wrow * n_super + (sb >> 3)];
                 const uint16_t d_bits    = (uint16_t)(dd & 0xFFFF);
@@ -3007,10 +3023,14 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
 #pragma unroll
         for (int kk = 0; kk < MMQ_RP_BK; kk++) {
             uint4 wq[MMQ_RP_TM];
+            uint4 wh[PRE ? MMQ_RP_TM : 1];
             float dsc[MMQ_RP_TM], deff[MMQ_RP_TM];
 #pragma unroll
             for (int r = 0; r < MMQ_RP_TM; r++) {
                 wq[r] = sW[ty + r * 16][kk];
+                if constexpr (PRE) {
+                    wh[r] = sWh[ty + r * 16][kk];
+                }
                 const float2 s = sWs[ty + r * 16][kk];
                 dsc[r]  = s.x;
                 deff[r] = s.y;
@@ -3023,14 +3043,28 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
                 const float sx = xb->s;
 #pragma unroll
                 for (int r = 0; r < MMQ_RP_TM; r++) {
-                    const uint32_t qa[4] = { wq[r].x, wq[r].y, wq[r].z, wq[r].w };
                     int idot = 0;
+                    if constexpr (PRE) {
+                        idot = ggml_cuda_dp4a((int) wq[r].x, xq32[0], idot);
+                        idot = ggml_cuda_dp4a((int) wh[r].x, xq32[4], idot);
+                        idot = ggml_cuda_dp4a((int) wq[r].y, xq32[1], idot);
+                        idot = ggml_cuda_dp4a((int) wh[r].y, xq32[5], idot);
+                        idot = ggml_cuda_dp4a((int) wq[r].z, xq32[2], idot);
+                        idot = ggml_cuda_dp4a((int) wh[r].z, xq32[6], idot);
+                        idot = ggml_cuda_dp4a((int) wq[r].w, xq32[3], idot);
+                        idot = ggml_cuda_dp4a((int) wh[r].w, xq32[7], idot);
+                        // two fused multiply-adds instead of mul, mul, fma, add
+                        acc[r][n] = fmaf(dsc[r] * dx, (float) idot, acc[r][n]);
+                        acc[r][n] = fmaf(-deff[r], sx, acc[r][n]);
+                    } else {
+                        const uint32_t qa[4] = { wq[r].x, wq[r].y, wq[r].z, wq[r].w };
 #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        idot = ggml_cuda_dp4a((int)( qa[j]       & 0x0F0F0F0Fu), xq32[j],     idot);
-                        idot = ggml_cuda_dp4a((int)((qa[j] >> 4) & 0x0F0F0F0Fu), xq32[j + 4], idot);
+                        for (int j = 0; j < 4; j++) {
+                            idot = ggml_cuda_dp4a((int)( qa[j]       & 0x0F0F0F0Fu), xq32[j],     idot);
+                            idot = ggml_cuda_dp4a((int)((qa[j] >> 4) & 0x0F0F0F0Fu), xq32[j + 4], idot);
+                        }
+                        acc[r][n] += dsc[r] * dx * (float) idot - deff[r] * sx;
                     }
-                    acc[r][n] += dsc[r] * dx * (float) idot - deff[r] * sx;
                 }
             }
         }
