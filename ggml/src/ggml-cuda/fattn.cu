@@ -815,10 +815,11 @@ static __device__ __forceinline__ int fattn_gather_scan(const int v, int & total
 }
 
 // blockIdx.y selects the mask row (a query); counts hold gridDim.x entries per row and idx n_sel per row
+// blockIdx.y = stream*nrs + row (nrs rows per KV stream, mask_s3 halves between the streams' masks)
 static __global__ void __launch_bounds__(256) fattn_gather_count(const half * __restrict__ mask, const int n_kv, int * __restrict__ counts,
-        const int64_t mask_row) {
+        const int64_t mask_row, const int nrs, const int64_t mask_s3) {
     __shared__ int wsum[4];
-    mask   += blockIdx.y*mask_row;
+    mask   += (blockIdx.y/nrs)*mask_s3 + (blockIdx.y%nrs)*mask_row;
     counts += blockIdx.y*gridDim.x;
     const int flags = fattn_gather_flags(mask, n_kv, blockIdx.x*FATTN_GATHER_CHUNK + threadIdx.x*8);
     int total;
@@ -830,9 +831,9 @@ static __global__ void __launch_bounds__(256) fattn_gather_count(const half * __
 
 static __global__ void __launch_bounds__(256) fattn_gather_compact(
         const half * __restrict__ mask, const int n_kv, const int * __restrict__ counts, int32_t * __restrict__ idx, const int n_sel,
-        const int64_t mask_row) {
+        const int64_t mask_row, const int nrs, const int64_t mask_s3) {
     __shared__ int wsum[4];
-    mask   += blockIdx.y*mask_row;
+    mask   += (blockIdx.y/nrs)*mask_s3 + (blockIdx.y%nrs)*mask_row;
     counts += blockIdx.y*gridDim.x;
     idx    += blockIdx.y*n_sel;
     int before = 0;
@@ -960,7 +961,8 @@ static __global__ void __launch_bounds__(256) fattn_dec_chunk(
         const int32_t * __restrict__ idx, const int n_keys, const float scale,
         const int64_t q_sh, const int64_t nb11, const int64_t nb12, const int64_t nb21, const int64_t nb22,
         float * __restrict__ part_o, float2 * __restrict__ part_ml,
-        const int64_t q_row, const int64_t mask_row, const int n_sel) {
+        const int64_t q_row, const int64_t mask_row, const int n_sel,
+        const int nrs, const int64_t q_s3, const int64_t k_s3, const int64_t v_s3, const int64_t mask_s3) {
     constexpr int C  = FATTN_DEC_C; // keys per block, one per lane
     constexpr int DW = D/4;         // dims per wave in the scores
 
@@ -972,14 +974,18 @@ static __global__ void __launch_bounds__(256) fattn_dec_chunk(
     const int chunk = blockIdx.x;
     const int g     = blockIdx.y;   // KV head
     const int n_kvh = gridDim.y;
-    // blockIdx.z is the query: its own Q row, mask row, index list and partial buffers
+    // blockIdx.z = stream*nrs + query: the stream's K/V, the query's own Q row, mask row, index list and partial buffers
     {
-        const int iq = blockIdx.z;
-        Q    += iq*q_row;
-        mask  = mask ? mask + iq*mask_row : mask;
-        idx   = idx  ? idx  + (int64_t) iq*n_sel : idx;
-        part_o  += (int64_t) iq*gridDim.x*n_kvh*G*D;
-        part_ml += (int64_t) iq*gridDim.x*n_kvh*G;
+        const int iz = blockIdx.z;
+        const int is = iz / nrs;
+        const int iq = iz % nrs;
+        Q    += is*q_s3 + iq*q_row;
+        K    += is*k_s3;
+        V    += is*v_s3;
+        mask  = mask ? mask + is*mask_s3 + iq*mask_row : mask;
+        idx   = idx  ? idx  + (int64_t) iz*n_sel : idx;
+        part_o  += (int64_t) iz*gridDim.x*n_kvh*G*D;
+        part_ml += (int64_t) iz*gridDim.x*n_kvh*G;
     }
     const int tid   = threadIdx.x;
     const int lane  = tid % 64;
@@ -1196,24 +1202,31 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
         }
         // whole blocks per row, 2-byte aligned blocks (the quants are read as 16-bit pairs)
         return t->nb[0] == ggml_type_size(t->type) && t->ne[0] % ggml_blck_size(t->type) == 0 &&
-            t->nb[1] % 2 == 0 && t->nb[2] % 2 == 0 && ((uintptr_t) t->data) % 2 == 0;
+            t->nb[1] % 2 == 0 && t->nb[2] % 2 == 0 && t->nb[3] % 2 == 0 && ((uintptr_t) t->data) % 2 == 0;
     };
     const bool k_f16 = K->type == GGML_TYPE_F16;
 
-    if (n_q < 1 || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-            mask->ne[1] < n_q || Q->nb[1] % 16 != 0 ||
+    // ne[3] are the KV streams (several sequences without a unified KV cache): one launch set per stream
+    const int64_t n_stream = Q->ne[3];
+    if (n_q < 1 || n_stream < 1 || K->ne[3] != n_stream || V->ne[3] != n_stream || mask->ne[2] != 1 ||
+            (mask->ne[3] != 1 && mask->ne[3] != n_stream) || mask->ne[1] < n_q || Q->nb[1] % 16 != 0 || Q->nb[3] % 16 != 0 ||
             Q->type != GGML_TYPE_F32 || !type_ok(K) || !type_ok(V) || mask->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             max_bias != 0.0f || logit_softcap != 0.0f || K->ne[2] != V->ne[2] || V->ne[0] != D || Q->ne[0] != D ||
             (D != 128 && D != 256) || G*K->ne[2] != Q->ne[2] || (G != 8 && G != 12 && G != 16) ||
             Q->nb[0] != sizeof(float) || Q->nb[2] % 16 != 0 || ((uintptr_t) Q->data) % 16 != 0 || mask->nb[0] != sizeof(half) ||
-            (k_f16 && (K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0)) || mask->ne[0] < K->ne[1]) {
+            (k_f16 && (K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0 || K->nb[3] % 16 != 0)) || V->nb[3] % 2 != 0 || mask->ne[0] < K->ne[1]) {
         return false;
     }
 
     const int64_t n_keys = sparse ? n_sel : K->ne[1];
     const int     n_ch   = (int) ((n_keys + FATTN_DEC_C - 1)/FATTN_DEC_C);
-    if (n_ch > FATTN_DEC_MAX_C) {
+    // several KV streams (no unified cache) only once the context is several times the selection: below that the older
+    // kernels stay faster (2 and 6 streams at 1K: -1...8 %, 2 streams at 4K: about -5 %).
+    // GGML_CUDA_NO_FA_DEC_STREAMS=1 disables it, GGML_CUDA_FA_DEC_STREAMS_MIN sets the n_kv/n_sel ratio (4).
+    static const bool st_disabled = getenv("GGML_CUDA_NO_FA_DEC_STREAMS") != nullptr;
+    static const int  st_min      = getenv("GGML_CUDA_FA_DEC_STREAMS_MIN") ? atoi(getenv("GGML_CUDA_FA_DEC_STREAMS_MIN")) : 4;
+    if (n_ch > FATTN_DEC_MAX_C || (n_stream > 1 && (st_disabled || K->ne[1] < (int64_t) st_min*n_sel))) {
         return false;
     }
 
@@ -1225,8 +1238,9 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
     const int64_t mask_row = mask->nb[1]/sizeof(half);
     const int64_t q_row    = Q->nb[1]/sizeof(float);
 
-    // a prompt ubatch goes through in blocks of rows so the partial buffers stay small
-    const int n_rows = prompt ? FATTN_DEC_PF_ROWS : n_q;
+    // a prompt ubatch goes through in blocks of rows (per stream) so the partial buffers stay small;
+    // decoding queries of all streams go in one launch set (blockIdx = stream*n_q + query, dst rows are contiguous)
+    const int n_rows = prompt ? FATTN_DEC_PF_ROWS : (int) n_stream*n_q;
 
     const int n_cnt = (int) ((K->ne[1] + FATTN_GATHER_CHUNK - 1)/FATTN_GATHER_CHUNK);
     ggml_cuda_pool_alloc<int32_t> idx(pool, sparse ? (size_t) n_rows*(n_sel + n_cnt) : 1);
@@ -1239,21 +1253,34 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
         constexpr int GT = decltype(g_c)::value;
         constexpr ggml_type TK = decltype(tk_c)::value;
         constexpr ggml_type TV = decltype(tv_c)::value;
-        for (int r0 = 0; r0 < n_q; r0 += n_rows) {
-            const int nr = std::min(n_rows, n_q - r0);
-            const half * mask_r = (const half *) mask->data + (int64_t) r0*mask_row;
+        auto run = [&](const char * Q_s, const char * K_s, const char * V_s, const half * mask_r, float * dst_r, const int nz, const int nrs,
+                       const int64_t q_s3, const int64_t k_s3, const int64_t v_s3, const int64_t mask_s3) {
             if (sparse) {
-                int32_t * counts = idx.get() + (size_t) nr*n_sel;
-                fattn_gather_count<<<dim3(n_cnt, nr, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, mask_row);
-                fattn_gather_compact<<<dim3(n_cnt, nr, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, idx.get(), (int) n_sel, mask_row);
+                int32_t * counts = idx.get() + (size_t) nz*n_sel;
+                fattn_gather_count<<<dim3(n_cnt, nz, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, mask_row, nrs, mask_s3);
+                fattn_gather_compact<<<dim3(n_cnt, nz, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, idx.get(), (int) n_sel, mask_row, nrs, mask_s3);
             }
-            fattn_dec_chunk<DT, GT, TK, TV><<<dim3(n_ch, n_kvh, nr), 256, 0, stream>>>(
-                (const float *) Q->data + (int64_t) r0*q_row, (const char *) K->data, (const char *) V->data, mask_r,
+            fattn_dec_chunk<DT, GT, TK, TV><<<dim3(n_ch, n_kvh, nz), 256, 0, stream>>>(
+                (const float *) Q_s, K_s, V_s, mask_r,
                 sparse ? idx.get() : nullptr, (int) n_keys, scale,
                 Q->nb[2]/sizeof(float), K->nb[1], K->nb[2], V->nb[1], V->nb[2], part_o.get(), part_ml.get(),
-                q_row, mask_row, (int) n_sel);
-            fattn_dec_combine<DT><<<dim3(n_kvh*GT, nr, 1), 256, 0, stream>>>(part_o.get(), part_ml.get(),
-                (float *) dst->data + (int64_t) r0*n_kvh*GT*DT, n_ch, GT);
+                q_row, mask_row, (int) n_sel, nrs, q_s3, k_s3, v_s3, mask_s3);
+            fattn_dec_combine<DT><<<dim3(n_kvh*GT, nz, 1), 256, 0, stream>>>(part_o.get(), part_ml.get(), dst_r, n_ch, GT);
+        };
+        if (!prompt) {
+            run((const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data, (float *) dst->data,
+                (int) n_stream*n_q, n_q, Q->nb[3]/sizeof(float), K->nb[3], V->nb[3], mask->ne[3] == 1 ? 0 : mask->nb[3]/sizeof(half));
+            return;
+        }
+        for (int64_t is = 0; is < n_stream; ++is)
+        for (int r0 = 0; r0 < n_q; r0 += n_rows) {
+            const int nr = std::min(n_rows, n_q - r0);
+            const char * Q_s    = (const char *) Q->data + is*Q->nb[3] + (int64_t) r0*Q->nb[1];
+            const char * K_s    = (const char *) K->data + is*K->nb[3];
+            const char * V_s    = (const char *) V->data + is*V->nb[3];
+            float      * dst_s  = (float *) ((char *) dst->data + is*dst->nb[3]) + (int64_t) r0*n_kvh*GT*DT;
+            const half * mask_r = (const half *) ((const char *) mask->data + (is % mask->ne[3])*mask->nb[3]) + (int64_t) r0*mask_row;
+            run(Q_s, K_s, V_s, mask_r, dst_s, nr, nr, 0, 0, 0, 0);
         }
     };
     using t_f16 = std::integral_constant<ggml_type, GGML_TYPE_F16>;
@@ -1366,8 +1393,8 @@ static bool ggml_cuda_flash_attn_ext_gather(ggml_backend_cuda_context & ctx, ggm
     cudaStream_t stream = ctx.stream();
 
     int32_t * counts = idx.get() + n_sel;
-    fattn_gather_count<<<n_chunks, 256, 0, stream>>>((const half *) mask->data, (int) K->ne[1], counts, 0);
-    fattn_gather_compact<<<n_chunks, 256, 0, stream>>>((const half *) mask->data, (int) K->ne[1], counts, idx.get(), (int) n_sel, 0);
+    fattn_gather_count<<<n_chunks, 256, 0, stream>>>((const half *) mask->data, (int) K->ne[1], counts, 0, 1, 0);
+    fattn_gather_compact<<<n_chunks, 256, 0, stream>>>((const half *) mask->data, (int) K->ne[1], counts, idx.get(), (int) n_sel, 0, 1, 0);
     fattn_gather_rows<<<(n_sel + 3)/4, 256, 0, stream>>>((const char *) K->data, (const char *) V->data, (const half *) mask->data, idx.get(),
         Kg.get(), Vg.get(), maskg.get(), n_head, row_k, row_v, K->nb[1], K->nb[2], V->nb[1], V->nb[2],
         mask->nb[1]/sizeof(half), n_mrow, (int) n_sel);
