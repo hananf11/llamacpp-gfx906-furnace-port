@@ -2956,6 +2956,15 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // SenseNova Loop: the mHC routing is built from ~48 small nodes per Sinkhorn iteration, for every attention and FFN block of every logical layer
+    if (model.arch == LLM_ARCH_SENSENOVA_LOOP) {
+        uint32_t n_mhc = model.hparams.mhc_end - model.hparams.mhc_start;
+        if (model.hparams.mhc_start >= model.hparams.loop_start && model.hparams.mhc_end <= model.hparams.loop_end) {
+            n_mhc *= model.hparams.loop_count;
+        }
+        res = std::max<uint32_t>(res, std::max<uint32_t>(1024u, 64u * model.n_tensors() + 128u * model.hparams.n_layer() + 48u * model.hparams.mhc_iterations * n_mhc));
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
