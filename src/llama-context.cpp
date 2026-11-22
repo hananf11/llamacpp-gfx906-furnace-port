@@ -3288,12 +3288,8 @@ public:
     }
 
     ~llama_io_write_host() {
-        // TODO: add backend support to batch tensor_get? or some other way to speed this up
-        for (const auto & winfo : winfos) {
-            if (async_get && async_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size)) {
-                continue;
-            }
-            ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+        if (winfos.empty()) {
+            return;
         }
 
         std::vector<ggml_tensor *> tensors;
@@ -3306,14 +3302,21 @@ public:
         data_offsets.reserve(winfos.size());
 
         for (const auto & winfo : winfos) {
+            // furnace: an async state copy enqueues the read on the tensor's device stream; the rest are batched (upstream)
+            if (async_get && async_get(winfo.tensor, base_ptr + winfo.data_offset, winfo.offset, winfo.size)) {
+                continue;
+            }
             tensors.push_back(winfo.tensor);
             offsets.push_back(winfo.offset);
             sizes.push_back(winfo.size);
             data_offsets.push_back(winfo.data_offset);
         }
 
+        if (tensors.empty()) {
+            return;
+        }
         std::vector<const ggml_tensor *> const_tensors(tensors.begin(), tensors.end());
-        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), winfos.size());
+        ggml_backend_tensor_get_n(const_tensors.data(), base_ptr, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
     }
 
     void write(const void * src, size_t size) override {
