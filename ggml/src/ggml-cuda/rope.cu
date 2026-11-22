@@ -1268,7 +1268,7 @@ void ggml_cuda_op_qsa_pool_norm_rope(ggml_backend_cuda_context & ctx, const ggml
     memcpy(&sections.v,  (const int32_t *) rope->op_params + 11, sizeof(int)*4);
 
     rope_corr_dims corr_dims;
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
