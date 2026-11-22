@@ -6230,6 +6230,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    {
+                        static const bool fuse_log = getenv("GGML_CUDA_FUSE_LOG") != nullptr;
+                        if (fuse_log) {
+                            static int n_logged = 0;
+                            if (n_logged < 400) {
+                                n_logged++;
+                                std::string seq;
+                                for (int j = 0; j <= nodes_to_skip; ++j) {
+                                    seq += std::string(j ? ">" : "") + ggml_op_name(cgraph->nodes[i + j]->op);
+                                }
+                                fprintf(stderr, "FUSE %s first=%s\n", seq.c_str(), node->name);
+                            }
+                        }
+                    }
                     for (int j = 1; j <= nodes_to_skip; ++j) {
                         ggml_cuda_repack_xq_invalidate(*cuda_ctx, cgraph->nodes[i + j], false, cgraph->nodes[i + nodes_to_skip]);
                     }
