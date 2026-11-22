@@ -138,7 +138,7 @@ static __device__ __forceinline__ int topk_moe_xfer(const int x) {
 #if defined(GGML_USE_HIP) && defined(GCN)
     return ggml_gcn_xfer_xor_i32<off>(x);
 #else
-    return __shfl_xor_sync(0xFFFFFFFF, x, off, WARP_SIZE);
+    return __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, x, off, WARP_SIZE);
 #endif // defined(GGML_USE_HIP) && defined(GCN)
 }
 
