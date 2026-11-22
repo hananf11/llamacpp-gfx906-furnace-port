@@ -4636,6 +4636,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        // ... and indexes linearly: SCALE accepts strided views upstream (#31146), so require contiguous in/out
+        if (!ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(scale) || !ggml_is_contiguous(tanh) || !ggml_is_contiguous(scale2) ||
+                scale2->type != GGML_TYPE_F32) {
+            return false;
+        }
+
         if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH) {
             return false;
         }
