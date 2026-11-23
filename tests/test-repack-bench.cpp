@@ -526,6 +526,14 @@ int main(int argc, char ** argv) {
         shapes.push_back({ "moe_down 768x2048x128 [" + r + "]", GGML_TYPE_Q6_K, 768, 2048, 128, 8, false, r });
         shapes.push_back({ "moe_down 768x2048x128 [" + r + "]", GGML_TYPE_Q4_K, 768, 2048, 128, 8, false, r });
     }
+    // Inkling 2 Mini experts (128 experts, 8 used): gate_up K=2304 N=2304 (bcast), down K=1152 N=2304
+    for (const auto & r : moe_routings(false)) {
+        shapes.push_back({ "inkling gate_up 2304x2304x128 [" + r + "]", GGML_TYPE_Q4_K, 2304, 2304, 128, 8, true, r });
+        shapes.push_back({ "inkling gate_up 2304x2304x128 [" + r + "]", GGML_TYPE_Q5_1, 2304, 2304, 128, 8, true, r });
+        shapes.push_back({ "inkling gate_up 2304x2304x128 [" + r + "]", GGML_TYPE_Q8_0, 2304, 2304, 128, 8, true, r });
+        shapes.push_back({ "inkling down 1152x2304x128 [" + r + "]",    GGML_TYPE_Q5_1, 1152, 2304, 128, 8, false, r });
+        shapes.push_back({ "inkling down 1152x2304x128 [" + r + "]",    GGML_TYPE_Q8_0, 1152, 2304, 128, 8, false, r });
+    }
     const int64_t dense[][2] = {
         { 2560, 10240 }, { 6144, 2560 }, { 2560, 6144 }, { 320, 10240 }, { 10240, 320 },
         { 2560, 12288 }, { 2560, 640 }, { 640, 2560 }, { 2560, 512 },
