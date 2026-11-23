@@ -5016,6 +5016,107 @@ static int ggml_cuda_try_inkling_situ(ggml_backend_cuda_context & ctx, ggml_cgra
     return idx[8] - i;
 }
 
+// Inkling 2 depth mix (llama_model_inkling2::graph::mix):
+//   CONCAT(b_k, ... CONCAT(b_1, cur)) RMS_NORM [CONT(TRANSPOSE(rms))] REPEAT(query) MUL_MAT(rms, rep) SOFT_MAX MUL_MAT(cont, sm)
+static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_MIX") != nullptr;
+    if (off) {
+        return -1;
+    }
+    std::vector<int> idx;
+    for (int j = i; j < cgraph->n_nodes && (int) idx.size() < INKLING_MIX_MAX_R + 6; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx.push_back(j);
+        }
+    }
+    int k = 0;
+    std::vector<ggml_tensor *> concats;
+    while (k < (int) idx.size() && cgraph->nodes[idx[k]]->op == GGML_OP_CONCAT) {
+        concats.push_back(cgraph->nodes[idx[k]]);
+        ++k;
+    }
+    const int nc = (int) concats.size();
+    if (nc < 1 || nc + 1 > INKLING_MIX_MAX_R || k + 6 > (int) idx.size()) {
+        return -1;
+    }
+    ggml_tensor * rms = cgraph->nodes[idx[k]], * cont = cgraph->nodes[idx[k + 1]], * rep = cgraph->nodes[idx[k + 2]];
+    ggml_tensor * mm1 = cgraph->nodes[idx[k + 3]], * sm = cgraph->nodes[idx[k + 4]], * mm2 = cgraph->nodes[idx[k + 5]];
+    if (rms->op != GGML_OP_RMS_NORM || cont->op != GGML_OP_CONT || rep->op != GGML_OP_REPEAT || mm1->op != GGML_OP_MUL_MAT ||
+            sm->op != GGML_OP_SOFT_MAX || mm2->op != GGML_OP_MUL_MAT) {
+        return -1;
+    }
+    // the concat chain: each concat along dim 1, src[1] is the previous concat (or the first state)
+    for (int c = 0; c < nc; ++c) {
+        if (ggml_get_op_params_i32(concats[c], 0) != 1 || (c > 0 && concats[c]->src[1] != concats[c - 1])) {
+            return -1;
+        }
+    }
+    const ggml_tensor * tr = cont->src[0];
+    if (rms->src[0] != concats[nc - 1] || tr->op != GGML_OP_TRANSPOSE || tr->src[0] != rms || mm1->src[0] != rms || mm1->src[1] != rep ||
+            sm->src[0] != mm1 || sm->src[1] != nullptr || mm2->src[0] != cont || mm2->src[1] != sm) {
+        return -1;
+    }
+    float max_bias;
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    if (max_bias != 0.0f || sm->src[2] != nullptr) {
+        return -1;
+    }
+    const ggml_tensor * query = rep->src[0];
+    const int64_t ne0 = rms->ne[0], T = rms->ne[2], R = rms->ne[1], nq = query->ne[1];
+    if (R != nc + 1 || nq > INKLING_MIX_MAX_Q || query->type != GGML_TYPE_F32 || query->nb[0] != sizeof(float) || query->ne[0] != ne0 ||
+            query->ne[2] != 1 || query->ne[3] != 1 || rms->ne[3] != 1 || mm2->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm2) ||
+            mm2->ne[0] != ne0 || mm2->ne[1] != nq || mm2->ne[2] != T) {
+        return -1;
+    }
+    inkling_mix_args a = {};
+    std::vector<const ggml_tensor *> leaves;
+    // rows in concat order: concats[nc-1]->src[0], ..., concats[0]->src[0], concats[0]->src[1]
+    for (int c = nc - 1; c >= 0; --c) {
+        leaves.push_back(concats[c]->src[0]);
+    }
+    leaves.push_back(concats[0]->src[1]);
+    for (int r = 0; r < (int) leaves.size(); ++r) {
+        const ggml_tensor * l = leaves[r];
+        if (l->type != GGML_TYPE_F32 || l->ne[0] != ne0 || l->ne[1] != 1 || l->ne[2] != T || l->ne[3] != 1 || l->nb[0] != sizeof(float) ||
+                l->nb[2] % sizeof(float) != 0) {
+            return -1;
+        }
+        a.src[r] = (const float *) l->data;
+        a.ss[r]  = l->nb[2]/sizeof(float);
+    }
+    // intermediates are used only inside the chain
+    for (int c = 0; c < nc; ++c) {
+        if (ggml_node_get_use_count(cgraph, idx[c]) != 1) {
+            return -1;
+        }
+    }
+    if (ggml_node_get_use_count(cgraph, idx[k]) != 2 || ggml_node_get_use_count(cgraph, idx[k + 1]) != 1 ||
+            ggml_node_get_use_count(cgraph, idx[k + 2]) != 1 || ggml_node_get_use_count(cgraph, idx[k + 3]) != 1 ||
+            ggml_node_get_use_count(cgraph, idx[k + 4]) != 1) {
+        return -1;
+    }
+    for (int q = k; q < k + 5; ++q) {
+        if (cgraph->nodes[idx[q]]->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return -1;
+        }
+    }
+    for (const ggml_tensor * l : leaves) {
+        if (!ggml_cuda_fusion_inputs_ok(mm2, {}, { l })) {
+            return -1;
+        }
+    }
+    if (!ggml_cuda_fusion_inputs_ok(mm2, {}, { query })) {
+        return -1;
+    }
+    memcpy(&a.kq,  (const float *) sm->op_params + 0, sizeof(float));
+    memcpy(&a.eps, (const float *) rms->op_params + 0, sizeof(float));
+    a.R = (int) R; a.nq = (int) nq; a.ne0 = (int) ne0;
+    a.query = (const float *) query->data; a.qs1 = query->nb[1]/sizeof(float);
+    a.dst = (float *) mm2->data; a.ds1 = mm2->nb[1]/sizeof(float); a.ds2 = mm2->nb[2]/sizeof(float);
+    ggml_cuda_inkling_mix(ctx, a, (int) T);
+    return idx[k + 5] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -5033,6 +5134,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR) {
         const int n = ggml_cuda_try_inkling_clip(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_CONCAT) {
+        const int n = ggml_cuda_try_inkling_mix(*cuda_ctx, cgraph, i);
         if (n >= 0) {
             return n;
         }

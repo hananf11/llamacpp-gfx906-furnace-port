@@ -8,3 +8,17 @@ void ggml_cuda_inkling_clip(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // out = b*tanh(g*ib)*sigmoid(g) * (lb > 0 ? lb*tanh(u*ilb) : u); g, u F32 views with contiguous rows (ne3 == 1)
 void ggml_cuda_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * dst,
         float ib, float b, float ilb, float lb);
+
+#define INKLING_MIX_MAX_R 8
+#define INKLING_MIX_MAX_Q 3
+struct inkling_mix_args {
+    const float * src[INKLING_MIX_MAX_R]; // state rows, in concat order
+    int64_t       ss[INKLING_MIX_MAX_R];  // token stride of each source, in floats
+    int           R, nq, ne0;
+    const float * query;                  // [ne0, nq]
+    int64_t       qs1;                    // row stride of query, in floats
+    float       * dst;                    // [ne0, nq, n_tokens]
+    int64_t       ds1, ds2;
+    float         kq, eps;
+};
+void ggml_cuda_inkling_mix(ggml_backend_cuda_context & ctx, const inkling_mix_args & a, int n_tokens);

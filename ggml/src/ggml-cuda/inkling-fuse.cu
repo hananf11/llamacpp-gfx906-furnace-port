@@ -72,3 +72,113 @@ void ggml_cuda_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor *
     k_inkling_situ<<<(n + block - 1)/block, block, 0, ctx.stream()>>>((const char *) g->data, (const char *) u->data, (float *) dst->data,
         (int) dst->ne[0], (int) dst->ne[1], g->nb[1], g->nb[2], u->nb[1], u->nb[2], ib, b, ilb, lb, n);
 }
+
+// depth mix: rows r of states = rms_norm(src[r]); scores[q][r] = kq*dot(states_r, query_q); p = softmax_r; out[q] = sum_r p[q][r]*states_r
+// pass 1: grid (chunks, tokens), partial sums of x^2 and x.query per row; pass 2: grid (chunks, tokens), each block redoes the
+// tiny softmax from the partials and writes its chunk of the output
+#define INKLING_MIX_THREADS 128
+#define INKLING_MIX_NA (INKLING_MIX_MAX_R*(1 + INKLING_MIX_MAX_Q))
+
+static __global__ void k_inkling_mix_partial(const inkling_mix_args a, float * __restrict__ part) {
+    const int c = blockIdx.x, t = blockIdx.y, nch = gridDim.x;
+    const int e = c*INKLING_MIX_THREADS + threadIdx.x;
+    float acc[INKLING_MIX_NA];
+#pragma unroll
+    for (int k = 0; k < INKLING_MIX_NA; ++k) {
+        acc[k] = 0.0f;
+    }
+    if (e < a.ne0) {
+        float qv[INKLING_MIX_MAX_Q];
+#pragma unroll
+        for (int q = 0; q < INKLING_MIX_MAX_Q; ++q) {
+            qv[q] = q < a.nq ? a.query[q*a.qs1 + e] : 0.0f;
+        }
+#pragma unroll
+        for (int r = 0; r < INKLING_MIX_MAX_R; ++r) {
+            if (r < a.R) {
+                const float x = a.src[r][t*a.ss[r] + e];
+                acc[r] = x*x;
+#pragma unroll
+                for (int q = 0; q < INKLING_MIX_MAX_Q; ++q) {
+                    acc[INKLING_MIX_MAX_R*(1 + q) + r] = x*qv[q];
+                }
+            }
+        }
+    }
+    __shared__ float red[INKLING_MIX_THREADS/WARP_SIZE][INKLING_MIX_NA];
+    const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+#pragma unroll
+    for (int k = 0; k < INKLING_MIX_NA; ++k) {
+        const float v = warp_reduce_sum(acc[k]);
+        if (lane == 0) {
+            red[warp][k] = v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < INKLING_MIX_NA) {
+        float v = 0.0f;
+        for (int w = 0; w < INKLING_MIX_THREADS/WARP_SIZE; ++w) {
+            v += red[w][threadIdx.x];
+        }
+        part[((size_t) t*nch + c)*INKLING_MIX_NA + threadIdx.x] = v;
+    }
+}
+
+static __global__ void k_inkling_mix_out(const inkling_mix_args a, const float * __restrict__ part) {
+    const int c = blockIdx.x, t = blockIdx.y, nch = gridDim.x;
+    __shared__ float tot[INKLING_MIX_NA];
+    __shared__ float w[INKLING_MIX_MAX_Q][INKLING_MIX_MAX_R];
+    if (threadIdx.x < INKLING_MIX_NA) {
+        float v = 0.0f;
+        for (int k = 0; k < nch; ++k) {
+            v += part[((size_t) t*nch + k)*INKLING_MIX_NA + threadIdx.x];
+        }
+        tot[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < a.nq) {
+        const int q = threadIdx.x;
+        float sc[INKLING_MIX_MAX_R], sd[INKLING_MIX_MAX_R];
+        float mx = -INFINITY;
+        for (int r = 0; r < a.R; ++r) {
+            sc[r] = rsqrtf(tot[r]/a.ne0 + a.eps);
+            sd[r] = tot[INKLING_MIX_MAX_R*(1 + q) + r]*sc[r]*a.kq;
+            mx = fmaxf(mx, sd[r]);
+        }
+        float sum = 0.0f;
+        for (int r = 0; r < a.R; ++r) {
+            sd[r] = expf(sd[r] - mx);
+            sum += sd[r];
+        }
+        for (int r = 0; r < a.R; ++r) {
+            w[q][r] = sd[r]/sum*sc[r];
+        }
+    }
+    __syncthreads();
+    const int e = c*INKLING_MIX_THREADS + threadIdx.x;
+    if (e >= a.ne0) {
+        return;
+    }
+    float o[INKLING_MIX_MAX_Q] = {0.0f};
+#pragma unroll
+    for (int r = 0; r < INKLING_MIX_MAX_R; ++r) {
+        if (r < a.R) {
+            const float x = a.src[r][t*a.ss[r] + e];
+#pragma unroll
+            for (int q = 0; q < INKLING_MIX_MAX_Q; ++q) {
+                o[q] += w[q < a.nq ? q : 0][r]*x;
+            }
+        }
+    }
+    for (int q = 0; q < a.nq; ++q) {
+        a.dst[t*a.ds2 + q*a.ds1 + e] = o[q];
+    }
+}
+
+void ggml_cuda_inkling_mix(ggml_backend_cuda_context & ctx, const inkling_mix_args & a, int n_tokens) {
+    const int nch = (a.ne0 + INKLING_MIX_THREADS - 1)/INKLING_MIX_THREADS;
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) n_tokens*nch*INKLING_MIX_NA);
+    const dim3 grid(nch, n_tokens);
+    k_inkling_mix_partial<<<grid, INKLING_MIX_THREADS, 0, ctx.stream()>>>(a, part.get());
+    k_inkling_mix_out<<<grid, INKLING_MIX_THREADS, 0, ctx.stream()>>>(a, part.get());
+}
