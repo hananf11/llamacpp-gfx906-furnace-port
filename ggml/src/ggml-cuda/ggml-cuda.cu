@@ -4959,12 +4959,76 @@ static int ggml_cuda_try_inkling_clip(ggml_backend_cuda_context & ctx, ggml_cgra
     return n - 1;
 }
 
+// Inkling 2 SiTU (llama-graph build_moe_ffn LLM_FFN_SITU), views between allowed:
+//   a=SCALE(g) TANH(a) b=SCALE sg=SIGMOID(g) act=MUL(b,sg) c=SCALE(u) TANH(c) d=SCALE out=MUL(act,d)
+static int ggml_cuda_try_inkling_situ(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_SITU") != nullptr;
+    if (off) {
+        return -1;
+    }
+    int idx[9];
+    int k = 0;
+    for (int j = i; j < cgraph->n_nodes && k < 9; ++j) {
+        if (ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            continue;
+        }
+        idx[k++] = j;
+    }
+    if (k < 9) {
+        return -1;
+    }
+    ggml_tensor * N[9];
+    for (int q = 0; q < 9; ++q) {
+        N[q] = cgraph->nodes[idx[q]];
+    }
+    auto is_un = [](const ggml_tensor * t, ggml_unary_op u) { return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == u; };
+    if (N[0]->op != GGML_OP_SCALE || !is_un(N[1], GGML_UNARY_OP_TANH) || N[2]->op != GGML_OP_SCALE || !is_un(N[3], GGML_UNARY_OP_SIGMOID) ||
+            N[4]->op != GGML_OP_MUL || N[5]->op != GGML_OP_SCALE || !is_un(N[6], GGML_UNARY_OP_TANH) || N[7]->op != GGML_OP_SCALE ||
+            N[8]->op != GGML_OP_MUL) {
+        return -1;
+    }
+    const ggml_tensor * g = N[0]->src[0];
+    const ggml_tensor * u = N[5]->src[0];
+    if (N[1]->src[0] != N[0] || N[2]->src[0] != N[1] || N[3]->src[0] != g || N[4]->src[0] != N[2] || N[4]->src[1] != N[3] ||
+            N[6]->src[0] != N[5] || N[7]->src[0] != N[6] || N[8]->src[0] != N[4] || N[8]->src[1] != N[7]) {
+        return -1;
+    }
+    const float * p0 = (const float *) N[0]->op_params, * p2 = (const float *) N[2]->op_params;
+    const float * p5 = (const float *) N[5]->op_params, * p7 = (const float *) N[7]->op_params;
+    if (p0[1] != 0.0f || p2[1] != 0.0f || p5[1] != 0.0f || p7[1] != 0.0f) {
+        return -1;
+    }
+    ggml_tensor * out = N[8];
+    if (g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
+            !ggml_are_same_shape(g, out) || !ggml_are_same_shape(u, out) || g->nb[0] != sizeof(float) || u->nb[0] != sizeof(float) ||
+            out->ne[3] != 1 || g->ne[3] != 1 || u->ne[3] != 1) {
+        return -1;
+    }
+    for (int q = 0; q < 8; ++q) {
+        if (ggml_node_get_use_count(cgraph, idx[q]) != 1 || (N[q]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+    }
+    if (!ggml_cuda_fusion_inputs_ok(out, {}, { g, u })) {
+        return -1;
+    }
+    ggml_cuda_inkling_situ(ctx, g, u, out, p0[0], p2[0], p5[0], p7[0]);
+    return idx[8] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_SCALE) {
+        const int n = ggml_cuda_try_inkling_situ(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR) {

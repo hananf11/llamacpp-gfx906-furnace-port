@@ -45,3 +45,30 @@ void ggml_cuda_inkling_clip(ggml_backend_cuda_context & ctx, const ggml_tensor *
     k_inkling_clip<WARP_SIZE><<<nrows, WARP_SIZE, 0, ctx.stream()>>>((const float *) x->data, sd, (float *) dst->data,
         ne0, nrs, eps_mul, eps_add, t, lo, hi);
 }
+
+// situ: out = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb); g, u strided views (rows contiguous), out contiguous
+static __global__ void k_inkling_situ(const char * __restrict__ g, const char * __restrict__ u, float * __restrict__ dst,
+        const int ne0, const int ne1, const int64_t gnb1, const int64_t gnb2, const int64_t unb1, const int64_t unb2,
+        const float ib, const float b, const float ilb, const float lb, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int64_t i0 = i % ne0;
+    const int64_t r  = i / ne0;
+    const int64_t i1 = r % ne1;
+    const int64_t i2 = r / ne1;
+    const float gv = ((const float *) (g + i1*gnb1 + i2*gnb2))[i0];
+    const float uv = ((const float *) (u + i1*unb1 + i2*unb2))[i0];
+    const float act = b*tanhf(gv*ib) * (1.0f/(1.0f + expf(-gv)));
+    const float up  = lb > 0.0f ? lb*tanhf(uv*ilb) : uv;
+    dst[i] = act*up;
+}
+
+void ggml_cuda_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * g, const ggml_tensor * u, ggml_tensor * dst,
+        float ib, float b, float ilb, float lb) {
+    const int64_t n = ggml_nelements(dst);
+    const int block = 256;
+    k_inkling_situ<<<(n + block - 1)/block, block, 0, ctx.stream()>>>((const char *) g->data, (const char *) u->data, (float *) dst->data,
+        (int) dst->ne[0], (int) dst->ne[1], g->nb[1], g->nb[2], u->nb[1], u->nb[2], ib, b, ilb, lb, n);
+}
