@@ -182,3 +182,19 @@ void ggml_cuda_inkling_mix(ggml_backend_cuda_context & ctx, const inkling_mix_ar
     k_inkling_mix_partial<<<grid, INKLING_MIX_THREADS, 0, ctx.stream()>>>(a, part.get());
     k_inkling_mix_out<<<grid, INKLING_MIX_THREADS, 0, ctx.stream()>>>(a, part.get());
 }
+
+// gate tail of control(): out = p + sgn*tanh(a)*x  (forget: p = x = cur, sgn = -1; gain: p = partial, x = message, sgn = +1)
+static __global__ void k_inkling_gate(const float * __restrict__ a, const float * __restrict__ x, const float * __restrict__ p,
+        float * __restrict__ dst, const float sgn, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = p[i] + sgn*tanhf(a[i])*x[i];
+    }
+}
+
+void ggml_cuda_inkling_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * x, const ggml_tensor * p,
+        ggml_tensor * dst, float sgn) {
+    const int64_t n = ggml_nelements(dst);
+    k_inkling_gate<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const float *) a->data, (const float *) x->data, (const float *) p->data,
+        (float *) dst->data, sgn, n);
+}

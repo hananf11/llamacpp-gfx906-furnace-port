@@ -22,3 +22,7 @@ struct inkling_mix_args {
     float         kq, eps;
 };
 void ggml_cuda_inkling_mix(ggml_backend_cuda_context & ctx, const inkling_mix_args & a, int n_tokens);
+
+// out = p + sgn*tanh(a)*x, all contiguous F32 of the same shape
+void ggml_cuda_inkling_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * x, const ggml_tensor * p,
+        ggml_tensor * dst, float sgn);

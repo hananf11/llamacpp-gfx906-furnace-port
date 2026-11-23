@@ -5117,12 +5117,54 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
     return idx[k + 5] - i;
 }
 
+// Inkling 2 control() gate tails: TANH(a) MUL(t, x) SUB(x, m) -> x - tanh(a)*x ; TANH(a) MUL(t, x) ADD(p, m) -> p + tanh(a)*x
+static int ggml_cuda_try_inkling_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_GATE") != nullptr;
+    if (off || i + 2 >= cgraph->n_nodes) {
+        return -1;
+    }
+    ggml_tensor * th = cgraph->nodes[i], * mul = cgraph->nodes[i + 1], * last = cgraph->nodes[i + 2];
+    if (th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || mul->op != GGML_OP_MUL ||
+            (last->op != GGML_OP_SUB && last->op != GGML_OP_ADD) || mul->src[0] != th || last->src[1] != mul) {
+        return -1;
+    }
+    const ggml_tensor * a = th->src[0];
+    const ggml_tensor * x = mul->src[1];
+    const ggml_tensor * p = last->src[0];
+    const bool is_sub = last->op == GGML_OP_SUB;
+    if (is_sub && p != x) {
+        return -1;
+    }
+    for (const ggml_tensor * t : { a, x, p, (const ggml_tensor *) last }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, last)) {
+            return -1;
+        }
+    }
+    if (ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
+            (th->flags & GGML_TENSOR_FLAG_OUTPUT) || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    // elementwise: dst may alias an input only at the same index
+    if (!ggml_cuda_fusion_inputs_ok(last, { a, x, p }, {})) {
+        return -1;
+    }
+    ggml_cuda_inkling_gate(ctx, a, x, p, last, is_sub ? -1.0f : 1.0f);
+    return 2;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        const int n = ggml_cuda_try_inkling_gate(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_SCALE) {
