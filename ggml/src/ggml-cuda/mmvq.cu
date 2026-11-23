@@ -468,11 +468,15 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN) {
         switch (ncols_dst) {
             case 1:
-#ifdef GGML_INKLING_NVFP4_NWARPS
+                // NVFP4 matvec is latency bound on gfx906: 1 warp per row beats 2 on the Inkling expert shapes
+                // (128x8 experts, k=2304: 79.2 -> 68.7 us; k=1152: 57.4 -> 51.1 us; 4 warps 128 us)
                 if (type == GGML_TYPE_NVFP4) {
+#ifdef GGML_INKLING_NVFP4_NWARPS
                     return GGML_INKLING_NVFP4_NWARPS;
-                }
+#else
+                    return 1;
 #endif
+                }
                 return 2;
             case 2:
             case 3:
