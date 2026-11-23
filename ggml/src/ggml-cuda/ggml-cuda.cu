@@ -6262,6 +6262,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     i += nodes_to_skip;
                     continue;
                 }
+                {
+                    // GGML_CUDA_OP_CENSUS=1: print op + name of every executed unfused node (split by CENSUS-SPLIT markers)
+                    static const bool census = getenv("GGML_CUDA_OP_CENSUS") != nullptr;
+                    if (census) {
+                        fprintf(stderr, "CENSUS %s %s %s\n", ggml_op_name(node->op),
+                                node->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(node)) : "-", node->name);
+                    }
+                }
 #ifndef NDEBUG
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
@@ -6357,6 +6365,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 #endif // USE_CUDA_GRAPH
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    { static const bool census = getenv("GGML_CUDA_OP_CENSUS") != nullptr; if (census) { fprintf(stderr, "CENSUS-SPLIT %d\n", cgraph->n_nodes); } }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
