@@ -532,6 +532,7 @@ int main(int argc, char ** argv) {
         { 2816, 4096 }, { 2816, 2048 }, { 4096, 2816 }, { 2816, 2112 }, { 2112, 2816 }, // Gemma 26B-A4B dense
         { 4096, 2048 }, { 2048, 4096 }, // Qwen 3.6-35B-A3B ssm_out / attn_output and in_proj class
         { 2560, 248320 }, // Flash-Next LM head
+        { 2304, 3072 }, { 2304, 1024 }, { 2304, 384 }, { 3072, 2304 }, { 2304, 4096 }, { 2304, 8576 }, // Inkling 2 attention (q, k/v, rel, out, q+k, q+gate+k+v+rel)
     };
     for (const auto & d : dense) {
         shapes.push_back({ "dense " + std::to_string(d[0]) + "x" + std::to_string(d[1]),

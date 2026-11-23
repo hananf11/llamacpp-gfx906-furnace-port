@@ -6264,7 +6264,9 @@ bool ggml_cuda_repack_q8_multi_group(const ggml_tensor * mm) {
     }
     const ggml_tensor * w = mm->src[0];
     return w->buffer && ggml_backend_buft_is_cuda_repack(w->buffer->buft) && w->type == GGML_TYPE_Q8_0 &&
-        w->ne[0] == 2560 && w->ne[1] >= 512 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        // 2560: Qwen class; 2304: Inkling 2 attention (+0.5 tok/s decode); other K opt-in with GGML_CUDA_Q8_MULTI_ANYK=1
+        (w->ne[0] == 2560 || w->ne[0] == 2304 || (getenv("GGML_CUDA_Q8_MULTI_ANYK") != nullptr && w->ne[0] % 256 == 0 && w->ne[0] <= 4096)) &&
+        w->ne[1] >= 256 && w->ne[2] == 1 && w->ne[3] == 1 &&
         mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32;
 }
 
