@@ -6473,7 +6473,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // (after the GLU fusions, which own gate/up pairs) dense repacked Q8_0 matvecs sharing their activation (grouped by graph_optimize)
     if (ggml_cuda_repack_q8_multi_ok(node)) {
         int n = 1;
-        while (n < 3 && i + n < cgraph->n_nodes && ggml_cuda_repack_q8_multi_ok(cgraph->nodes[i + n]) &&
+        while (n < ggml_cuda_repack_q8_multi_max() && i + n < cgraph->n_nodes && ggml_cuda_repack_q8_multi_ok(cgraph->nodes[i + n]) &&
                 cgraph->nodes[i + n]->src[1] == node->src[1] &&
                 cgraph->nodes[i + n]->src[0]->ne[0] == node->src[0]->ne[0] &&
                 (cgraph->nodes[i + n]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
@@ -7043,7 +7043,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             continue;
         }
         int placed = i;
-        for (int j = i + 1; j < cgraph->n_nodes && placed - i < 2; ++j) {
+        const int group_max = kind == 1 ? ggml_cuda_repack_q8_multi_max() : 3;
+        for (int j = i + 1; j < cgraph->n_nodes && placed - i < group_max - 1; ++j) {
             ggml_tensor * b = cgraph->nodes[j];
             const bool same_kind = kind == 1 ? ggml_cuda_repack_q8_multi_group(b) : ggml_cuda_f32_multi_group(b);
             if (b->src[1] != a->src[1] || !same_kind || b->src[0]->ne[0] != a->src[0]->ne[0]) {

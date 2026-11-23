@@ -2103,17 +2103,28 @@ static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_rowu(
 // Up to three dense Q8_0 matvecs that read the same activation (GDN qkv + z, attention
 // q/k/v) in one launch over their concatenated rows; per row identical to
 // mul_mat_vec_q8_0_repacked<1, 1, false>. Saves a launch and its ramp/tail per extra matrix.
+#define Q8_MULTI_MAX 6
 struct q8_multi_args {
-    const uint8_t * w[3];
-    float *         y[3];
-    uint32_t        ne1[3];
-    uint32_t        start[3];
+    const uint8_t * w[Q8_MULTI_MAX];
+    float *         y[Q8_MULTI_MAX];
+    uint32_t        ne1[Q8_MULTI_MAX];
+    uint32_t        start[Q8_MULTI_MAX]; // UINT32_MAX for unused slots
 };
+
+// the matrix a global row belongs to (rows of the grouped matrices sit back to back)
+static __device__ __forceinline__ int q8_multi_which(const q8_multi_args & args, const uint32_t grow) {
+    int t = 0;
+#pragma unroll
+    for (int k = 1; k < Q8_MULTI_MAX; ++k) {
+        t = grow >= args.start[k] ? k : t;
+    }
+    return t;
+}
 
 static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_multi(
         const q8_multi_args args, const block_q8_1 * __restrict__ xq, const uint32_t ne0) {
 #if defined(GGML_USE_HIP) && defined(GCN)
-    const int t = blockIdx.x >= args.start[2] ? 2 : (blockIdx.x >= args.start[1] ? 1 : 0);
+    const int t = q8_multi_which(args, blockIdx.x);
     const uint8_t * wbase = args.w[t];
     const uint32_t  ne1   = args.ne1[t];
     const uint32_t  row   = blockIdx.x - args.start[t];
@@ -2159,7 +2170,7 @@ template <int ITERS>
 static __global__ void __launch_bounds__(64) mul_mat_vec_q8_0_repacked_multi_u(
         const q8_multi_args args, const block_q8_1 * __restrict__ xq, const uint32_t ne0) {
 #if defined(GGML_USE_HIP) && defined(GCN)
-    const int t = blockIdx.x >= args.start[2] ? 2 : (blockIdx.x >= args.start[1] ? 1 : 0);
+    const int t = q8_multi_which(args, blockIdx.x);
     const uint8_t * wbase = args.w[t];
     const uint32_t  ne1   = args.ne1[t];
     const uint32_t  row   = blockIdx.x - args.start[t];
@@ -4436,7 +4447,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_multi_nc
 #if defined(GGML_USE_HIP) && defined(GCN)
     // the rows of the grouped matrices sit back to back; each wave resolves its own matrix
     const uint32_t grow = blockIdx.x * 4 + threadIdx.x / 64;
-    const int      t    = grow >= args.start[2] ? 2 : (grow >= args.start[1] ? 1 : 0);
+    const int      t    = q8_multi_which(args, grow);
     const uint32_t row  = grow - args.start[t];
     const uint32_t ne1  = args.ne1[t];
     if (row >= ne1) {
@@ -4530,7 +4541,7 @@ static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_repacked_lds_nc(
     const int lane = threadIdx.x % 64;
     const int wave = threadIdx.x / 64;
     const uint32_t grow0 = blockIdx.x * (4 * ROWS) + wave * ROWS;
-    const int      t     = grow0 >= args.start[2] ? 2 : (grow0 >= args.start[1] ? 1 : 0);
+    const int      t     = q8_multi_which(args, grow0);
     const uint32_t row0  = grow0 - args.start[t];
     const uint32_t ne1   = args.ne1[t];
     const bool wave_ok   = row0 < ne1; // an idle wave still joins the barriers
@@ -4622,7 +4633,7 @@ static bool q8_lds_nc_dispatch(const q8_multi_args & args, const uint32_t rows, 
     if (disabled || ne11 < 4 || ne11 > 8) {
         return false;
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < Q8_MULTI_MAX; i++) {
         if (args.start[i] != UINT32_MAX && args.ne1[i] % 4 != 0) {
             return false;
         }
@@ -4671,7 +4682,7 @@ static __global__ void __launch_bounds__(64 * WAVES) mul_mat_vec_q8_0_repacked_l
     uint16_t db[ITERS];
     auto load = [&](const uint32_t grow) {
         const uint32_t g = grow < rows ? grow : 0;
-        const int      t = g >= args.start[2] ? 2 : (g >= args.start[1] ? 1 : 0);
+        const int      t = q8_multi_which(args, g);
         const uint32_t r = g - args.start[t];
         const int      * qs_int  = reinterpret_cast<const int *>(args.w[t]);
         const uint16_t * d_plane = reinterpret_cast<const uint16_t *>(args.w[t] + (size_t) args.ne1[t] * nsp * 32);
@@ -4725,7 +4736,7 @@ static __global__ void __launch_bounds__(64 * WAVES) mul_mat_vec_q8_0_repacked_l
                 acc[c] += dw * sd[c * n_blocks + sb] * (float) idot;
             }
         }
-        const int      t = grow >= args.start[2] ? 2 : (grow >= args.start[1] ? 1 : 0);
+        const int      t = q8_multi_which(args, grow);
         const uint32_t r = grow - args.start[t];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -5063,7 +5074,7 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
             if (nc >= 4) {
                 q8_multi_args one = {};
                 one.w[0] = w; one.y[0] = dst_d + c0 * ne01; one.ne1[0] = (uint32_t) ne01;
-                one.start[0] = 0; one.start[1] = UINT32_MAX; one.start[2] = UINT32_MAX;
+                one.start[0] = 0; for (int k_ = 1; k_ < Q8_MULTI_MAX; ++k_) { one.start[k_] = UINT32_MAX; }
                 if (q8_lds_nc_dispatch(one, (uint32_t) ne01, xq + c0 * x_stride, nc, (uint32_t) ne00, (uint32_t) x_stride, stream)) {
                     continue;
                 }
@@ -5085,7 +5096,7 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                 {
                     q8_multi_args one = {};
                     one.w[0] = w; one.y[0] = dst_d; one.ne1[0] = (uint32_t) ne01;
-                    one.start[0] = 0; one.start[1] = UINT32_MAX; one.start[2] = UINT32_MAX;
+                    one.start[0] = 0; for (int k_ = 1; k_ < Q8_MULTI_MAX; ++k_) { one.start[k_] = UINT32_MAX; }
                     if (q8_lds_rows_dispatch(one, (uint32_t) ne01, xq, ne11, (uint32_t) ne00, (uint32_t) x_stride, stream)) {
                         return;
                     }
@@ -6277,8 +6288,17 @@ bool ggml_cuda_repack_q8_multi_ok(const ggml_tensor * mm) {
         (x->ne[1] == 1 || ggml_is_contiguous(x)) && ggml_is_contiguous(mm);
 }
 
+int ggml_cuda_repack_q8_multi_max() {
+    static const int m = [] {
+        const char * e = getenv("GGML_CUDA_Q8_MULTI_MAX");
+        const int v = e ? atoi(e) : Q8_MULTI_MAX;
+        return v < 2 ? 2 : (v > Q8_MULTI_MAX ? Q8_MULTI_MAX : v);
+    }();
+    return m;
+}
+
 void ggml_cuda_mul_mat_repacked_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n) {
-    GGML_ASSERT(n >= 2 && n <= 3);
+    GGML_ASSERT(n >= 2 && n <= Q8_MULTI_MAX);
     const ggml_tensor * src1 = mms[0]->src[1];
     const int64_t ne00 = mms[0]->src[0]->ne[0];
     const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
@@ -6287,7 +6307,7 @@ void ggml_cuda_mul_mat_repacked_multi(ggml_backend_cuda_context & ctx, ggml_tens
     const block_q8_1 * xq = repack_quantize_x(ctx, src1, ne10_padded, src1_q8_1, stream);
     q8_multi_args args = {};
     uint32_t rows = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < Q8_MULTI_MAX; i++) {
         args.start[i] = rows;
         if (i < n) {
             args.w[i]   = (const uint8_t *) mms[i]->src[0]->data;
