@@ -30,3 +30,7 @@ void ggml_cuda_inkling_gate(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // out[kv,t,h] (F16) = tab[pos[kv,t], h, t] - sink[0,h,t] + mask[kv,t]; tab F32 [B,H,T] contiguous, sink F32 [1,H,T], pos I32, mask F16
 void ggml_cuda_inkling_relmask(ggml_backend_cuda_context & ctx, const ggml_tensor * tab, const ggml_tensor * sink, const ggml_tensor * pos,
         const ggml_tensor * mask, ggml_tensor * dst);
+
+// out = (cur + ssm_conv(x, w))*scale + bias; x [K-1+T, C, B] (rows contiguous), w [K, C], cur [C, T, B] (rows contiguous), out contiguous
+void ggml_cuda_inkling_conv_tail(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
+        int64_t cnb1, int64_t cnb2, ggml_tensor * dst, float scale, float bias);

@@ -5239,12 +5239,78 @@ static int ggml_cuda_try_inkling_relmask(ggml_backend_cuda_context & ctx, ggml_c
     return idx[6] - i;
 }
 
+// Inkling 2 convolve() tail: SSM_CONV(x, w) [views] ADD(cur, conv) SCALE -> one kernel (static taps only; dynamic taps sit between)
+static int ggml_cuda_try_inkling_conv_tail(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_CONV_TAIL") != nullptr;
+    if (off) {
+        return -1;
+    }
+    int idx[3];
+    int k = 0;
+    for (int j = i; j < cgraph->n_nodes && k < 3; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx[k++] = j;
+        }
+    }
+    if (k < 3) {
+        return -1;
+    }
+    ggml_tensor * conv = cgraph->nodes[idx[0]], * add = cgraph->nodes[idx[1]], * sc = cgraph->nodes[idx[2]];
+    if (conv->op != GGML_OP_SSM_CONV || add->op != GGML_OP_ADD || sc->op != GGML_OP_SCALE || sc->src[0] != add) {
+        return -1;
+    }
+    // add->src[1] is a reshape of the conv output
+    const ggml_tensor * o = add->src[1];
+    while (o && o != conv && ggml_cuda_is_view_or_noop(o)) {
+        o = o->src[0];
+    }
+    if (o != conv || add->src[1]->data != conv->data) {
+        return -1;
+    }
+    const ggml_tensor * x = conv->src[0], * w = conv->src[1], * cur = add->src[0];
+    const int64_t C = conv->ne[0], T = conv->ne[1], B = conv->ne[2];
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+            x->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || cur->nb[0] != sizeof(float) || !ggml_is_contiguous(sc) ||
+            x->ne[1] != C || x->ne[2] != B || x->ne[0] != w->ne[0] - 1 + T || w->ne[1] != C || T > 8 ||
+            ggml_nelements(sc) != C*T*B || ggml_nelements(cur) != C*T*B || cur->ne[0] != C || !ggml_is_contiguous(conv) ||
+            !ggml_is_contiguous(add) || add->src[1]->ne[0] != C) {
+        return -1;
+    }
+    // cur as [C, T, B]: its rows (tokens) must map 1:1 with stride nb[1], sequences with T*nb[1] (2-D [C, n_tokens] view)
+    const int64_t cnb1 = cur->nb[1];
+    int64_t cnb2;
+    if (cur->ne[1] == T*B && cur->ne[2] == 1 && cur->ne[3] == 1) {
+        cnb2 = T*cur->nb[1];
+    } else if (cur->ne[1] == T && cur->ne[2] == B && cur->ne[3] == 1) {
+        cnb2 = cur->nb[2];
+    } else {
+        return -1;
+    }
+    if (ggml_node_get_use_count(cgraph, idx[0]) != 1 || ggml_node_get_use_count(cgraph, idx[1]) != 1 ||
+            (conv->flags & GGML_TENSOR_FLAG_OUTPUT) || (add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    if (!ggml_cuda_fusion_inputs_ok(sc, { cur }, { x, w })) {
+        return -1;
+    }
+    const float * sp = (const float *) sc->op_params;
+    ggml_cuda_inkling_conv_tail(ctx, x, w, cur, cnb1, cnb2, sc, sp[0], sp[1]);
+    return idx[2] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_SSM_CONV) {
+        const int n = ggml_cuda_try_inkling_conv_tail(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_SUB) {

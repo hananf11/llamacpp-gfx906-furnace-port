@@ -224,3 +224,32 @@ void ggml_cuda_inkling_relmask(ggml_backend_cuda_context & ctx, const ggml_tenso
         (const int32_t *) pos->data, (const half *) mask->data, (half *) dst->data, n_kv, n_t, H, B,
         pos->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), sink->nb[2]/sizeof(float), n);
 }
+
+// conv tail: out[c, t, b] = (cur[c, t, b] + sum_k x[t + k, c, b]*w[k, c]) * scale + bias  (SSM_CONV -> ADD(cur, .) -> SCALE)
+static __global__ void k_inkling_conv_tail(const char * __restrict__ x, const float * __restrict__ w, const char * __restrict__ cur,
+        float * __restrict__ dst, const int C, const int T, const int K, const int64_t xnb1, const int64_t xnb2, const int64_t wnb1,
+        const int64_t cnb1, const int64_t cnb2, const float scale, const float bias) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+    const float * xr = (const float *) (x + c*xnb1 + b*xnb2);
+    const float * wr = (const float *) ((const char *) w + c*wnb1);
+    for (int t = 0; t < T; ++t) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            sum += xr[t + k]*wr[k];
+        }
+        const float cv = ((const float *) (cur + t*cnb1 + b*cnb2))[c];
+        dst[((int64_t) b*T + t)*C + c] = (cv + sum)*scale + bias;
+    }
+}
+
+void ggml_cuda_inkling_conv_tail(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
+        int64_t cnb1, int64_t cnb2, ggml_tensor * dst, float scale, float bias) {
+    const int C = (int) dst->ne[0], T = (int) dst->ne[1], B = (int) dst->ne[2], K = (int) w->ne[0];
+    const dim3 grid((C + 255)/256, B);
+    k_inkling_conv_tail<<<grid, 256, 0, ctx.stream()>>>((const char *) x->data, (const float *) w->data, (const char *) cur->data,
+        (float *) dst->data, C, T, K, x->nb[1], x->nb[2], w->nb[1], cnb1, cnb2, scale, bias);
+}

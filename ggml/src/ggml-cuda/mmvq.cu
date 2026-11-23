@@ -468,6 +468,11 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     } else if (table_id == MMVQ_PARAMETERS_GCN) {
         switch (ncols_dst) {
             case 1:
+#ifdef GGML_INKLING_NVFP4_NWARPS
+                if (type == GGML_TYPE_NVFP4) {
+                    return GGML_INKLING_NVFP4_NWARPS;
+                }
+#endif
                 return 2;
             case 2:
             case 3:
