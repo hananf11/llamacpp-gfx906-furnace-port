@@ -10714,6 +10714,10 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    for (int n : { 1, 2, 3, 4, 5, 8 }) { // Inkling 2 Q4_0 experts (requantised file): gate_up K=2304, down K=1152
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
     for (int n : { 1, 2, 3, 4, 8 }) { // Inkling 2 NVFP4 experts (GCN MoE matvec)
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
@@ -14427,6 +14431,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // Inkling 2 Mini full-attention decode at depth (INKLING-ATTN): 24 heads, 8 KV heads, D=128, 1 token, per-head mask, sinks, q8_0/q4_0/f16 KV
+    for (int64_t kv : { 4096, 16384, 32768 }) {
+        for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, kt, kt, {0, 1, 2, 3}, true, false, 0, 0, 24));
+        }
+    }
     // Inkling 2 Mini expert shapes at prefill ubatch sizes (INKLING-PREFILL): 128 experts, 8 used
     for (ggml_type t : { GGML_TYPE_NVFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
         for (int n : { 128, 512, 2048 }) {
