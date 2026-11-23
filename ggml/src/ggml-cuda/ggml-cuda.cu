@@ -72,6 +72,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/inkling-fuse.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -4897,12 +4898,80 @@ static bool ggml_cuda_match_qsa_score(const ggml_cgraph * cgraph, int i, ggml_cu
     return true;
 }
 
+// Inkling 2 clip(): [MUL(x, s)] SQR SUM_ROWS SQRT SCALE FILL DIV CLAMP MUL -> one row kernel. Returns nodes to skip, or -1.
+static int ggml_cuda_try_inkling_clip(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_CLIP") != nullptr;
+    if (off) {
+        return -1;
+    }
+    const bool has_mul = cgraph->nodes[i]->op == GGML_OP_MUL;
+    const int  b       = has_mul ? i + 1 : i;
+    const int  n       = (b - i) + 8;
+    if (i + n > cgraph->n_nodes) {
+        return -1;
+    }
+    static const ggml_op chain[8] = { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+    for (int k = 0; k < 8; ++k) {
+        if (cgraph->nodes[b + k]->op != chain[k]) {
+            return -1;
+        }
+    }
+    ggml_tensor * sqr = cgraph->nodes[b + 0], * sum = cgraph->nodes[b + 1], * sq = cgraph->nodes[b + 2], * sc = cgraph->nodes[b + 3];
+    ggml_tensor * fill = cgraph->nodes[b + 4], * div = cgraph->nodes[b + 5], * cl = cgraph->nodes[b + 6], * out = cgraph->nodes[b + 7];
+    ggml_tensor * cur = sqr->src[0];
+    ggml_tensor * x = cur, * s = nullptr;
+    if (has_mul) {
+        ggml_tensor * mul = cgraph->nodes[i];
+        if (cur != mul) {
+            return -1;
+        }
+        x = mul->src[0];
+        s = mul->src[1];
+        // s broadcasts over rows only: same row length, contiguous, x rows a multiple of s rows
+        if (!s || s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || s->ne[0] != x->ne[0] || ggml_nrows(x) % ggml_nrows(s) != 0 ||
+                !ggml_can_repeat(s, x)) {
+            return -1;
+        }
+    }
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] > 1024 || !ggml_is_contiguous(out) ||
+            sum->src[0] != sqr || sq->src[0] != sum || sc->src[0] != sq || fill->src[0] != sc ||
+            div->src[0] != fill || div->src[1] != sc || cl->src[0] != div ||
+            out->src[0] != cur || out->src[1] != cl || !ggml_are_same_shape(out, x)) {
+        return -1;
+    }
+    // every intermediate is used only inside the chain
+    for (int k = i; k < i + n - 1; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        const int uses = ggml_node_get_use_count(cgraph, k);
+        const int want = (t == cur) ? 2 : (t == sc ? 2 : 1);
+        if (uses != want || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+    }
+    const float * sp = (const float *) sc->op_params;
+    const float * cp = (const float *) cl->op_params;
+    const float   t  = ((const float *) fill->op_params)[0];
+    const int out_idx = i + n - 1;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1)) {
+        return -1;
+    }
+    ggml_cuda_inkling_clip(ctx, x, s, out, sp[0], sp[1], t, cp[0], cp[1]);
+    return n - 1;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR) {
+        const int n = ggml_cuda_try_inkling_clip(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_CONCAT) {
