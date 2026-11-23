@@ -5152,12 +5152,106 @@ static int ggml_cuda_try_inkling_gate(ggml_backend_cuda_context & ctx, ggml_cgra
     return 2;
 }
 
+// Inkling 2 relative-bias mask: SUB(tab, sink) CONT(permute) GET_ROWS(., pos) CONT(permute) CPY(mask->F32) ADD CPY(->F16)
+static int ggml_cuda_try_inkling_relmask(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_RELMASK") != nullptr;
+    if (off) {
+        return -1;
+    }
+    int idx[7];
+    int k = 0;
+    for (int j = i; j < cgraph->n_nodes && k < 7; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx[k++] = j;
+        }
+    }
+    if (k < 7) {
+        return -1;
+    }
+    ggml_tensor * N[7];
+    for (int q = 0; q < 7; ++q) {
+        N[q] = cgraph->nodes[idx[q]];
+    }
+    static const ggml_op want[7] = { GGML_OP_SUB, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_CONT, GGML_OP_CPY, GGML_OP_ADD, GGML_OP_CPY };
+    for (int q = 0; q < 7; ++q) {
+        if (N[q]->op != want[q]) {
+            return -1;
+        }
+    }
+    auto base = [](const ggml_tensor * t) { while (t->view_src && t->op != GGML_OP_NONE && ggml_cuda_is_view_or_noop(t)) { t = t->src[0]; } return t; };
+    ggml_tensor * sub = N[0], * c1 = N[1], * gr = N[2], * c2 = N[3], * mcast = N[4], * add = N[5], * out = N[6];
+    const ggml_tensor * tab  = sub->src[0];
+    const ggml_tensor * sink = sub->src[1];
+    const ggml_tensor * pos  = gr->src[1];
+    const ggml_tensor * mask = mcast->src[0];
+    static const bool dbg = getenv("GGML_CUDA_INKLING_FUSE_DEBUG") != nullptr;
+    auto fail = [&](int why) { if (dbg) { fprintf(stderr, "relmask reject %d at %s\n", why, sub->name); } return -1; };
+    if (base(c1->src[0]) != sub || gr->src[0] != c1 || base(c2->src[0]) != gr || add->src[0] != c2 || add->src[1] != mcast ||
+            out->src[0] != add) {
+        return fail(1);
+    }
+    const int64_t B = tab->ne[0], H = tab->ne[1], T = tab->ne[2];
+    if (tab->type != GGML_TYPE_F32 || !ggml_is_contiguous(tab) || tab->ne[3] != 1 ||
+            sink->type != GGML_TYPE_F32 || sink->ne[0] != 1 || sink->ne[1] != H || sink->ne[2] != T || sink->nb[1] != sizeof(float) ||
+            pos->type != GGML_TYPE_I32 || pos->nb[0] != sizeof(int32_t) || pos->ne[1] != T || pos->ne[2] != 1 ||
+            mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mcast->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F16 || !ggml_is_contiguous(out) ||
+            out->ne[0] != pos->ne[0] || out->ne[0] != mask->ne[0] || out->ne[1] != T || mask->ne[1] != T || out->ne[2] != H || out->ne[3] != 1 ||
+            c1->ne[0] != H || c1->ne[1] != B || gr->ne[0] != H || gr->ne[1] != pos->ne[0] || gr->ne[2] != T) {
+        if (dbg) {
+            fprintf(stderr, "relmask shapes tab %ld %ld %ld %ld c%d sink %ld %ld %ld nb1 %zu pos %ld %ld %ld t%d mask %ld %ld %ld %ld t%d mc t%d out %ld %ld %ld %ld t%d c1 %ld %ld gr %ld %ld %ld\n",
+                (long) tab->ne[0], (long) tab->ne[1], (long) tab->ne[2], (long) tab->ne[3], (int) ggml_is_contiguous(tab),
+                (long) sink->ne[0], (long) sink->ne[1], (long) sink->ne[2], sink->nb[1], (long) pos->ne[0], (long) pos->ne[1], (long) pos->ne[2], (int) pos->type,
+                (long) mask->ne[0], (long) mask->ne[1], (long) mask->ne[2], (long) mask->ne[3], (int) mask->type, (int) mcast->type,
+                (long) out->ne[0], (long) out->ne[1], (long) out->ne[2], (long) out->ne[3], (int) out->type,
+                (long) c1->ne[0], (long) c1->ne[1], (long) gr->ne[0], (long) gr->ne[1], (long) gr->ne[2]);
+        }
+        return fail(2);
+    }
+    for (int q = 0; q < 6; ++q) {
+        if ((N[q]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return fail(3);
+        }
+    }
+    // the F32 mask cast (node 4) may have other readers: it is then still computed, the rest is fused
+    const bool keep_cast = ggml_node_get_use_count(cgraph, idx[4]) != 1;
+    for (int q = 1; q < 6; ++q) {
+        if (q == 4 && keep_cast) {
+            continue;
+        }
+        if (ggml_node_get_use_count(cgraph, idx[q]) != 1) {
+            if (dbg) { fprintf(stderr, "relmask uses node %d = %d\n", q, ggml_node_get_use_count(cgraph, idx[q])); }
+            return fail(4);
+        }
+    }
+    if (!ggml_cuda_fusion_inputs_ok(out, {}, { tab, sink, pos, mask })) {
+        return fail(5);
+    }
+    // the kept cast runs after the fused kernel: its buffer may reuse memory of inputs that are dead in the unfused order
+    // (pos after GET_ROWS, tab/sink after SUB), and it must not overlap the fused output either
+    if (keep_cast && !ggml_cuda_fusion_inputs_ok(mcast, {}, { (const ggml_tensor *) out })) {
+        return fail(6);
+    }
+    ggml_cuda_inkling_relmask(ctx, tab, sink, pos, mask, out);
+    if (keep_cast) {
+        ggml_cuda_cpy(ctx, mcast->src[0], mcast->src[1]);
+    }
+    return idx[6] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_SUB) {
+        const int n = ggml_cuda_try_inkling_relmask(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_UNARY) {

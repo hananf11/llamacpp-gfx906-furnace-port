@@ -198,3 +198,29 @@ void ggml_cuda_inkling_gate(ggml_backend_cuda_context & ctx, const ggml_tensor *
     k_inkling_gate<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const float *) a->data, (const float *) x->data, (const float *) p->data,
         (float *) dst->data, sgn, n);
 }
+
+// relative-position bias into the per-head F16 mask (llm_graph_context::build_attn_rel, unchunked path):
+//   out[kv, t, h] = tab[pos[kv, t], h, t] - sink[h, t] + mask[kv, t]
+static __global__ void k_inkling_relmask(const float * __restrict__ tab, const float * __restrict__ sink, const int32_t * __restrict__ pos,
+        const half * __restrict__ mask, half * __restrict__ dst, const int n_kv, const int n_t, const int H, const int B,
+        const int64_t pos_s1, const int64_t mask_s1, const int64_t sink_s1, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int kv = i % n_kv;
+    const int t  = (i / n_kv) % n_t;
+    const int h  = i / ((int64_t) n_kv*n_t);
+    const int p  = pos[kv + t*pos_s1];
+    const float v = tab[p + (int64_t) B*(h + (int64_t) H*t)] - sink[h + t*sink_s1] + __half2float(mask[kv + t*mask_s1]);
+    dst[i] = __float2half(v);
+}
+
+void ggml_cuda_inkling_relmask(ggml_backend_cuda_context & ctx, const ggml_tensor * tab, const ggml_tensor * sink, const ggml_tensor * pos,
+        const ggml_tensor * mask, ggml_tensor * dst) {
+    const int n_kv = (int) dst->ne[0], n_t = (int) dst->ne[1], H = (int) dst->ne[2], B = (int) tab->ne[0];
+    const int64_t n = ggml_nelements(dst);
+    k_inkling_relmask<<<(n + 255)/256, 256, 0, ctx.stream()>>>((const float *) tab->data, (const float *) sink->data,
+        (const int32_t *) pos->data, (const half *) mask->data, (half *) dst->data, n_kv, n_t, H, B,
+        pos->nb[1]/sizeof(int32_t), mask->nb[1]/sizeof(half), sink->nb[2]/sizeof(float), n);
+}

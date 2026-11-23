@@ -26,3 +26,7 @@ void ggml_cuda_inkling_mix(ggml_backend_cuda_context & ctx, const inkling_mix_ar
 // out = p + sgn*tanh(a)*x, all contiguous F32 of the same shape
 void ggml_cuda_inkling_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * x, const ggml_tensor * p,
         ggml_tensor * dst, float sgn);
+
+// out[kv,t,h] (F16) = tab[pos[kv,t], h, t] - sink[0,h,t] + mask[kv,t]; tab F32 [B,H,T] contiguous, sink F32 [1,H,T], pos I32, mask F16
+void ggml_cuda_inkling_relmask(ggml_backend_cuda_context & ctx, const ggml_tensor * tab, const ggml_tensor * sink, const ggml_tensor * pos,
+        const ggml_tensor * mask, ggml_tensor * dst);
