@@ -34,3 +34,7 @@ void ggml_cuda_inkling_relmask(ggml_backend_cuda_context & ctx, const ggml_tenso
 // out = (cur + ssm_conv(x, w))*scale + bias; x [K-1+T, C, B] (rows contiguous), w [K, C], cur [C, T, B] (rows contiguous), out contiguous
 void ggml_cuda_inkling_conv_tail(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
         int64_t cnb1, int64_t cnb2, ggml_tensor * dst, float scale, float bias);
+
+// dynamic-tap conv: x [K-1+T, C, B], w [K, C], cur [C, T, B] (strides cnb1/cnb2), dyn [K, n_heads, T*B] contiguous rows, cph = C/n_heads
+void ggml_cuda_inkling_conv_dyn(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
+        int64_t cnb1, int64_t cnb2, const ggml_tensor * dyn, int cph, ggml_tensor * dst, float scale);

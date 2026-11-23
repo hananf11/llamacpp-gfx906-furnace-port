@@ -253,3 +253,40 @@ void ggml_cuda_inkling_conv_tail(ggml_backend_cuda_context & ctx, const ggml_ten
     k_inkling_conv_tail<<<grid, 256, 0, ctx.stream()>>>((const char *) x->data, (const float *) w->data, (const char *) cur->data,
         (float *) dst->data, C, T, K, x->nb[1], x->nb[2], w->nb[1], cnb1, cnb2, scale, bias);
 }
+
+// dynamic convolve(): out[c,t,b] = (cur[c,t,b] + sum_k x[t+k,c,b]*w[k,c] + sum_lag dyn[lag, h(c), t] * x[t + K-1-lag, c, b]) * scale
+static __global__ void k_inkling_conv_dyn(const char * __restrict__ x, const float * __restrict__ w, const char * __restrict__ cur,
+        const float * __restrict__ dyn, float * __restrict__ dst, const int C, const int T, const int K, const int cph,
+        const int64_t xnb1, const int64_t xnb2, const int64_t wnb1, const int64_t cnb1, const int64_t cnb2,
+        const int64_t dnb1, const int64_t dnb2, const float scale) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+    const float * xr = (const float *) (x + c*xnb1 + b*xnb2);
+    const float * wr = (const float *) ((const char *) w + c*wnb1);
+    const int h = c / cph;
+    for (int t = 0; t < T; ++t) {
+        const int tt = b*T + t;
+        const float * dr = (const float *) ((const char *) dyn + h*dnb1 + tt*dnb2);
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            sum += xr[t + k]*wr[k];
+        }
+        for (int lag = 0; lag < K; ++lag) {
+            sum += xr[t + K - 1 - lag]*dr[lag];
+        }
+        const float cv = ((const float *) (cur + t*cnb1 + b*cnb2))[c];
+        dst[(int64_t) tt*C + c] = (cv + sum)*scale;
+    }
+}
+
+void ggml_cuda_inkling_conv_dyn(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
+        int64_t cnb1, int64_t cnb2, const ggml_tensor * dyn, int cph, ggml_tensor * dst, float scale) {
+    const int C = (int) x->ne[1], B = (int) x->ne[2], K = (int) w->ne[0], T = (int) x->ne[0] - K + 1;
+    const dim3 grid((C + 255)/256, B);
+    k_inkling_conv_dyn<<<grid, 256, 0, ctx.stream()>>>((const char *) x->data, (const float *) w->data, (const char *) cur->data,
+        (const float *) dyn->data, (float *) dst->data, C, T, K, cph, x->nb[1], x->nb[2], w->nb[1], cnb1, cnb2,
+        dyn->nb[1], dyn->nb[2], scale);
+}

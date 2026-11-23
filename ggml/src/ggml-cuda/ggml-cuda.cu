@@ -5298,12 +5298,130 @@ static int ggml_cuda_try_inkling_conv_tail(ggml_backend_cuda_context & ctx, ggml
     return idx[2] - i;
 }
 
+// Inkling 2 dynamic convolve(): SSM_CONV(x, w) CONT MUL_MAT(proj -> dyn) [MUL ADD] (CONT MUL ADD)x(K-1) ADD(cur, .) SCALE
+// the MUL_MAT that makes the taps runs as is (it reads only the layer input); the rest is one kernel
+static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
+static int ggml_cuda_try_inkling_conv_dyn(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_CONV_DYN") != nullptr;
+    if (off) {
+        return -1;
+    }
+    std::vector<int> idx;
+    for (int j = i; j < cgraph->n_nodes && idx.size() < 24; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx.push_back(j);
+        }
+    }
+    auto op_at = [&](int q) { return q < (int) idx.size() ? cgraph->nodes[idx[q]]->op : GGML_OP_NONE; };
+    if (op_at(0) != GGML_OP_SSM_CONV || op_at(1) != GGML_OP_CONT || op_at(2) != GGML_OP_MUL_MAT) {
+        return -1;
+    }
+    ggml_tensor * conv = cgraph->nodes[idx[0]];
+    ggml_tensor * mm   = cgraph->nodes[idx[2]];
+    const ggml_tensor * x = conv->src[0], * w = conv->src[1];
+    const int K = (int) w->ne[0];
+    // expected tail: MUL ADD, then (CONT MUL ADD) x (K-1), then ADD SCALE
+    int q = 3;
+    if (op_at(q) != GGML_OP_MUL || op_at(q + 1) != GGML_OP_ADD) {
+        return -1;
+    }
+    q += 2;
+    for (int lag = 1; lag < K; ++lag) {
+        if (op_at(q) != GGML_OP_CONT || op_at(q + 1) != GGML_OP_MUL || op_at(q + 2) != GGML_OP_ADD) {
+            return -1;
+        }
+        q += 3;
+    }
+    if (op_at(q) != GGML_OP_ADD || op_at(q + 1) != GGML_OP_SCALE) {
+        return -1;
+    }
+    ggml_tensor * radd = cgraph->nodes[idx[q]];
+    ggml_tensor * sc   = cgraph->nodes[idx[q + 1]];
+    const int nfused = q + 2;
+    // the running sum: the first ADD reads the conv output and the lag-0 term, each later ADD reads the previous one
+    ggml_tensor * prev = cgraph->nodes[idx[4]];
+    auto root = [](const ggml_tensor * t) { while (t && t->view_src && ggml_cuda_is_view_or_noop(t)) { t = t->src[0]; } return t; };
+    if (root(prev->src[0]) != conv && root(prev->src[1]) != conv) {
+        return -1;
+    }
+    for (int lag = 1, p = 5; lag < K; ++lag, p += 3) {
+        ggml_tensor * a = cgraph->nodes[idx[p + 2]];
+        if (root(a->src[0]) != prev) {
+            return -1;
+        }
+        prev = a;
+    }
+    if (sc->src[0] != radd || root(radd->src[1]) != prev) {
+        return -1;
+    }
+    // every tap MUL reads the reshaped tap matrix (the MUL_MAT output)
+    // taps in graph order are lag 0..K-1: the window of lag reads x columns from K-1-lag (checked by the CPU-reference A/B)
+    for (int lag = 0; lag < K; ++lag) {
+        const int mi = lag == 0 ? 3 : 5 + 3*(lag - 1) + 1;
+        ggml_tensor * mul = cgraph->nodes[idx[mi]];
+        if (root(mul->src[1]) != mm) {
+            return -1;
+        }
+    }
+    const ggml_tensor * cur = radd->src[0];
+    const int64_t C = x->ne[1], B = x->ne[2], T = x->ne[0] - K + 1;
+    const int64_t n_heads = mm->ne[0]/K;
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            x->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || cur->nb[0] != sizeof(float) || !ggml_is_contiguous(mm) ||
+            w->ne[1] != C || n_heads < 1 || C % n_heads != 0 || mm->ne[0] != K*n_heads || mm->ne[1] != T*B || mm->ne[2] != 1 ||
+            !ggml_is_contiguous(sc) || ggml_nelements(sc) != C*T*B || cur->ne[0] != C || T > 8) {
+        return -1;
+    }
+    int64_t cnb2;
+    if (cur->ne[1] == T*B && cur->ne[2] == 1 && cur->ne[3] == 1) {
+        cnb2 = T*cur->nb[1];
+    } else if (cur->ne[1] == T && cur->ne[2] == B && cur->ne[3] == 1) {
+        cnb2 = cur->nb[2];
+    } else {
+        return -1;
+    }
+    for (int k = 0; k < nfused - 1; ++k) {
+        if (k == 2) {
+            continue; // the MUL_MAT keeps its output, read by the taps
+        }
+        if (ggml_node_get_use_count(cgraph, idx[k]) != 1 || (cgraph->nodes[idx[k]]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return -1;
+        }
+    }
+    // the tap MUL_MAT is computed as usual and keeps its output, so other readers of it stay valid
+    if (!ggml_cuda_fusion_inputs_ok(sc, { cur }, { x, w, mm })) {
+        return -1;
+    }
+    // the MUL_MAT must not write memory the conv still reads
+    if (!ggml_cuda_fusion_inputs_ok(mm, {}, { x, w, cur })) {
+        return -1;
+    }
+    const float * sp = (const float *) sc->op_params;
+    if (sp[1] != 0.0f) {
+        return -1;
+    }
+    ggml_cuda_compute_forward(ctx, mm);
+    // dyn viewed as [K, n_heads, T*B]
+    ggml_tensor dyn = *mm;
+    dyn.ne[0] = K; dyn.ne[1] = n_heads; dyn.ne[2] = T*B; dyn.ne[3] = 1;
+    dyn.nb[0] = sizeof(float); dyn.nb[1] = K*sizeof(float); dyn.nb[2] = mm->nb[1]; dyn.nb[3] = dyn.nb[2]*dyn.ne[2];
+    ggml_cuda_inkling_conv_dyn(ctx, x, w, cur, cur->nb[1], cnb2, &dyn, (int) (C/n_heads), sc, sp[0]);
+    return idx[nfused - 1] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_fusion_off_at(node)) {
         return 0;
+    }
+
+    if (node->op == GGML_OP_SSM_CONV) {
+        const int n = ggml_cuda_try_inkling_conv_dyn(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_SSM_CONV) {
