@@ -1098,6 +1098,27 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
+    // one block holds ncols_dst waves; past 4 tokens the block gets slower per token (Inkling NVFP4 experts at 5 tokens:
+    // 448 us against 370 us for 5 x the 1-token cost), so wide batches run as chunks of GGML_CUDA_MOE_CHUNK (default 4)
+    static const uint32_t chunk_max = [] {
+        const char * e = getenv("GGML_CUDA_MOE_CHUNK");
+        const int v = e ? atoi(e) : 4;
+        return (uint32_t) (v < 1 ? 1 : (v > 8 ? 8 : v));
+    }();
+    if (ncols_dst > chunk_max) {
+        for (uint32_t c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
+            const uint32_t n = std::min(chunk_max, ncols_dst - c0);
+            ggml_cuda_mm_fusion_args_device f = fusion;
+            if (f.shared_dst) {
+                f.shared_dst += (size_t) c0*f.shared_stride_col_dst;
+            }
+            mul_mat_vec_q_moe_launch<type>(
+                vx, (const block_q8_1 *) vy + (size_t) c0*stride_col_y, ids + (size_t) c0*ids_stride, f, dst + (size_t) c0*stride_col_dst,
+                ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst, n, ids_stride, warp_size, nchannels_dst, stream);
+        }
+        return;
+    }
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
