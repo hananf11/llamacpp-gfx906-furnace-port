@@ -38,3 +38,7 @@ void ggml_cuda_inkling_conv_tail(ggml_backend_cuda_context & ctx, const ggml_ten
 // dynamic-tap conv: x [K-1+T, C, B], w [K, C], cur [C, T, B] (strides cnb1/cnb2), dyn [K, n_heads, T*B] contiguous rows, cph = C/n_heads
 void ggml_cuda_inkling_conv_dyn(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * cur,
         int64_t cnb1, int64_t cnb2, const ggml_tensor * dyn, int cph, ggml_tensor * dst, float scale);
+
+// dst[o, t] = <w[o, :n], rms_norm(a_t)> + <w[o, n:], rms_norm(m_t)>; a, m F32 [n, T] (rows contiguous), w F32 [2n, N], dst [N, T]
+void ggml_cuda_inkling_ctrl_down(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * m, const ggml_tensor * w,
+        ggml_tensor * dst, float eps);

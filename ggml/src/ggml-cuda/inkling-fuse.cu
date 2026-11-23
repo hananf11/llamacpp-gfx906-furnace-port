@@ -290,3 +290,46 @@ void ggml_cuda_inkling_conv_dyn(ggml_backend_cuda_context & ctx, const ggml_tens
         (const float *) dyn->data, (float *) dst->data, C, T, K, cph, x->nb[1], x->nb[2], w->nb[1], cnb1, cnb2,
         dyn->nb[1], dyn->nb[2], scale);
 }
+
+// controller input: h[o, t] = <W[o, :n], rms_norm(a_t)> + <W[o, n:], rms_norm(m_t)>  (RMS_NORM RMS_NORM CONCAT MUL_MAT)
+// one block per (output, token): the two row norms and the two dot products in one pass, combined at the end
+#define INKLING_CTRLDOWN_THREADS 256
+static __global__ void __launch_bounds__(INKLING_CTRLDOWN_THREADS) k_inkling_ctrl_down(
+        const char * __restrict__ a, const int64_t anb1, const char * __restrict__ m, const int64_t mnb1,
+        const char * __restrict__ w, const int64_t wnb1, float * __restrict__ dst, const int64_t dnb1,
+        const int ne0, const float eps) {
+    const int o = blockIdx.x, t = blockIdx.y;
+    const float * as = (const float *) (a + t*anb1);
+    const float * ms = (const float *) (m + t*mnb1);
+    const float * wr = (const float *) (w + o*wnb1);
+    float sa = 0.0f, sm = 0.0f, da = 0.0f, dm = 0.0f;
+    for (int i = threadIdx.x; i < ne0; i += INKLING_CTRLDOWN_THREADS) {
+        const float x = as[i], y = ms[i];
+        sa += x*x;
+        sm += y*y;
+        da += x*wr[i];
+        dm += y*wr[ne0 + i];
+    }
+    sa = warp_reduce_sum(sa); sm = warp_reduce_sum(sm); da = warp_reduce_sum(da); dm = warp_reduce_sum(dm);
+    __shared__ float red[INKLING_CTRLDOWN_THREADS/WARP_SIZE][4];
+    const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        red[warp][0] = sa; red[warp][1] = sm; red[warp][2] = da; red[warp][3] = dm;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        for (int k = 0; k < INKLING_CTRLDOWN_THREADS/WARP_SIZE; ++k) {
+            r0 += red[k][0]; r1 += red[k][1]; r2 += red[k][2]; r3 += red[k][3];
+        }
+        const float ra = rsqrtf(r0/ne0 + eps), rm = rsqrtf(r1/ne0 + eps);
+        ((float *) ((char *) dst + t*dnb1))[o] = r2*ra + r3*rm;
+    }
+}
+
+void ggml_cuda_inkling_ctrl_down(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * m, const ggml_tensor * w,
+        ggml_tensor * dst, float eps) {
+    const dim3 grid((unsigned) w->ne[1], (unsigned) a->ne[1]);
+    k_inkling_ctrl_down<<<grid, INKLING_CTRLDOWN_THREADS, 0, ctx.stream()>>>((const char *) a->data, a->nb[1], (const char *) m->data, m->nb[1],
+        (const char *) w->data, w->nb[1], (float *) dst->data, dst->nb[1], (int) a->ne[0], eps);
+}

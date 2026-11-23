@@ -5409,6 +5409,65 @@ static int ggml_cuda_try_inkling_conv_dyn(ggml_backend_cuda_context & ctx, ggml_
     return idx[nfused - 1] - i;
 }
 
+// Inkling 2 controller input: RMS_NORM(a) [CONT(m)] RMS_NORM(m) CONCAT(dim 0) MUL_MAT(down, concat) -> one kernel.
+// The CONT of the message stays (the gain tail reads it too): it is run first, the rest is the fused kernel.
+static int ggml_cuda_try_inkling_ctrl_down(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_INKLING_CTRLDOWN") != nullptr;
+    static const bool dbg = getenv("GGML_CUDA_INKLING_FUSE_DEBUG") != nullptr;
+    if (off) {
+        return -1;
+    }
+    std::vector<int> idx;
+    for (int j = i; j < cgraph->n_nodes && idx.size() < 5; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx.push_back(j);
+        }
+    }
+    auto op_at = [&](int q) { return q < (int) idx.size() ? cgraph->nodes[idx[q]]->op : GGML_OP_NONE; };
+    if (op_at(0) != GGML_OP_RMS_NORM) {
+        return -1;
+    }
+    int q = 1;
+    ggml_tensor * cont = nullptr;
+    if (op_at(q) == GGML_OP_CONT) {
+        cont = cgraph->nodes[idx[q]];
+        ++q;
+    }
+    if (op_at(q) != GGML_OP_RMS_NORM || op_at(q + 1) != GGML_OP_CONCAT || op_at(q + 2) != GGML_OP_MUL_MAT) {
+        return -1;
+    }
+    ggml_tensor * n1 = cgraph->nodes[idx[0]], * n2 = cgraph->nodes[idx[q]], * cat = cgraph->nodes[idx[q + 1]], * mm = cgraph->nodes[idx[q + 2]];
+    const ggml_tensor * a = n1->src[0];
+    const ggml_tensor * m = n2->src[0];
+    const ggml_tensor * w = mm->src[0];
+    auto fail = [&](int why) { if (dbg) { fprintf(stderr, "ctrl_down reject %d at %s\n", why, n1->name); } return -1; };
+    if (cat->src[0] != n1 || cat->src[1] != n2 || ggml_get_op_params_i32(cat, 0) != 0 || mm->src[1] != cat || (cont && m != cont)) {
+        return fail(1);
+    }
+    float e1, e2;
+    memcpy(&e1, n1->op_params, sizeof(float));
+    memcpy(&e2, n2->op_params, sizeof(float));
+    const int64_t n = a->ne[0], T = a->ne[1];
+    if (e1 != e2 || a->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+            a->nb[0] != sizeof(float) || m->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || m->ne[0] != n || m->ne[1] != T ||
+            a->ne[2] != 1 || a->ne[3] != 1 || m->ne[2] != 1 || m->ne[3] != 1 || w->ne[0] != 2*n || w->ne[2] != 1 || w->ne[3] != 1 ||
+            mm->ne[0] != w->ne[1] || mm->ne[1] != T || !ggml_is_contiguous(mm) || T > 8 || n % 4 != 0) {
+        return fail(2);
+    }
+    if (ggml_node_get_use_count(cgraph, idx[0]) != 1 || ggml_node_get_use_count(cgraph, idx[q]) != 1 ||
+            ggml_node_get_use_count(cgraph, idx[q + 1]) != 1 || (n1->flags & GGML_TENSOR_FLAG_OUTPUT) || (n2->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return fail(3);
+    }
+    if (!ggml_cuda_fusion_inputs_ok(mm, {}, { a, m, w })) {
+        return fail(4);
+    }
+    if (cont) {
+        ggml_cuda_compute_forward(ctx, cont);
+    }
+    ggml_cuda_inkling_ctrl_down(ctx, a, m, w, mm, e1);
+    return idx[q + 2] - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -5454,6 +5513,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_SQR) {
         const int n = ggml_cuda_try_inkling_clip(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int n = ggml_cuda_try_inkling_ctrl_down(*cuda_ctx, cgraph, i);
         if (n >= 0) {
             return n;
         }
@@ -6829,6 +6895,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (census) {
                         fprintf(stderr, "CENSUS %s %s %s\n", ggml_op_name(node->op),
                                 node->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(node)) : "-", node->name);
+                        if ((node->op == GGML_OP_CONT || node->op == GGML_OP_CPY) && getenv("GGML_CUDA_CENSUS_SHAPES")) {
+                            const ggml_tensor * a = node->src[0];
+                            fprintf(stderr, "CSHAPE %s %s src ne=%ld,%ld,%ld,%ld nb=%zu,%zu,%zu,%zu -> ne=%ld,%ld,%ld,%ld t=%s>%s\n",
+                                ggml_op_name(node->op), node->name,
+                                (long) a->ne[0], (long) a->ne[1], (long) a->ne[2], (long) a->ne[3], a->nb[0], a->nb[1], a->nb[2], a->nb[3],
+                                (long) node->ne[0], (long) node->ne[1], (long) node->ne[2], (long) node->ne[3],
+                                ggml_type_name(a->type), ggml_type_name(node->type));
+                        }
                     }
                 }
 #ifndef NDEBUG
