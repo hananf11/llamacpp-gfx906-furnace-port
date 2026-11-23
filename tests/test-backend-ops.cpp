@@ -14422,6 +14422,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // Inkling 2 Mini decode shapes (INKLING-PERF): 128 experts, 8 used, 1 token. gate_up: k=2304 m=2304; down: k=1152 m=2304.
+    for (ggml_type t : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_K }) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, false, 2304, 1, 2304)); // gate_up
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152)); // down
+    }
+    // Inkling dense decode (n=1): attn q/k/v/out (2304 x 3072/1024), attn_gate, router, output head
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 3072, 1, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1024, 1, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2304, 1, 3072, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 201024, 1, 2304, {1, 1}, {1, 1})); // output head
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 2304, {1, 1}, {1, 1}));     // router
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 16, 2304, {1, 1}, {1, 1}));   // the 16x1025 outlier shape
 
     return test_cases;
 }
