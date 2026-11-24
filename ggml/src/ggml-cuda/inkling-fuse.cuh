@@ -10,7 +10,7 @@ void ggml_cuda_inkling_situ(ggml_backend_cuda_context & ctx, const ggml_tensor *
         float ib, float b, float ilb, float lb);
 
 #define INKLING_MIX_MAX_R 8
-#define INKLING_MIX_MAX_Q 3
+#define INKLING_MIX_MAX_Q 4
 struct inkling_mix_args {
     const float * src[INKLING_MIX_MAX_R]; // state rows, in concat order
     int64_t       ss[INKLING_MIX_MAX_R];  // token stride of each source, in floats

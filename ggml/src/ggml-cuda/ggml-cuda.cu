@@ -5033,6 +5033,7 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
     if (off) {
         return -1;
     }
+    static const bool mixdbg = getenv("GGML_CUDA_INKLING_FUSE_DEBUG") != nullptr;
     std::vector<int> idx;
     for (int j = i; j < cgraph->n_nodes && (int) idx.size() < INKLING_MIX_MAX_R + 6; ++j) {
         if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
@@ -5047,36 +5048,36 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
     }
     const int nc = (int) concats.size();
     if (nc < 1 || nc + 1 > INKLING_MIX_MAX_R || k + 6 > (int) idx.size()) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 1, i); } return -1; }
     }
     ggml_tensor * rms = cgraph->nodes[idx[k]], * cont = cgraph->nodes[idx[k + 1]], * rep = cgraph->nodes[idx[k + 2]];
     ggml_tensor * mm1 = cgraph->nodes[idx[k + 3]], * sm = cgraph->nodes[idx[k + 4]], * mm2 = cgraph->nodes[idx[k + 5]];
     if (rms->op != GGML_OP_RMS_NORM || cont->op != GGML_OP_CONT || rep->op != GGML_OP_REPEAT || mm1->op != GGML_OP_MUL_MAT ||
             sm->op != GGML_OP_SOFT_MAX || mm2->op != GGML_OP_MUL_MAT) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 2, i); } return -1; }
     }
     // the concat chain: each concat along dim 1, src[1] is the previous concat (or the first state)
     for (int c = 0; c < nc; ++c) {
         if (ggml_get_op_params_i32(concats[c], 0) != 1 || (c > 0 && concats[c]->src[1] != concats[c - 1])) {
-            return -1;
+            { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 3, i); } return -1; }
         }
     }
     const ggml_tensor * tr = cont->src[0];
     if (rms->src[0] != concats[nc - 1] || tr->op != GGML_OP_TRANSPOSE || tr->src[0] != rms || mm1->src[0] != rms || mm1->src[1] != rep ||
             sm->src[0] != mm1 || sm->src[1] != nullptr || mm2->src[0] != cont || mm2->src[1] != sm) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 4, i); } return -1; }
     }
     float max_bias;
     memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
     if (max_bias != 0.0f || sm->src[2] != nullptr) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 5, i); } return -1; }
     }
     const ggml_tensor * query = rep->src[0];
     const int64_t ne0 = rms->ne[0], T = rms->ne[2], R = rms->ne[1], nq = query->ne[1];
     if (R != nc + 1 || nq > INKLING_MIX_MAX_Q || query->type != GGML_TYPE_F32 || query->nb[0] != sizeof(float) || query->ne[0] != ne0 ||
             query->ne[2] != 1 || query->ne[3] != 1 || rms->ne[3] != 1 || mm2->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm2) ||
             mm2->ne[0] != ne0 || mm2->ne[1] != nq || mm2->ne[2] != T) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject 6 at node %d: R %ld nc %d nq %ld qtype %d qnb0 %zu qne0 %ld ne0 %ld qne2 %ld qne3 %ld rmsne3 %ld mm2type %d mm2contig %d mm2ne %ld %ld %ld (T %ld)\n", i, (long) R, nc, (long) nq, (int) query->type, query->nb[0], (long) query->ne[0], (long) ne0, (long) query->ne[2], (long) query->ne[3], (long) rms->ne[3], (int) mm2->type, (int) ggml_is_contiguous(mm2), (long) mm2->ne[0], (long) mm2->ne[1], (long) mm2->ne[2], (long) T); } return -1; }
     }
     inkling_mix_args a = {};
     std::vector<const ggml_tensor *> leaves;
@@ -5089,7 +5090,7 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
         const ggml_tensor * l = leaves[r];
         if (l->type != GGML_TYPE_F32 || l->ne[0] != ne0 || l->ne[1] != 1 || l->ne[2] != T || l->ne[3] != 1 || l->nb[0] != sizeof(float) ||
                 l->nb[2] % sizeof(float) != 0) {
-            return -1;
+            { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 7, i); } return -1; }
         }
         a.src[r] = (const float *) l->data;
         a.ss[r]  = l->nb[2]/sizeof(float);
@@ -5097,26 +5098,26 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
     // intermediates are used only inside the chain
     for (int c = 0; c < nc; ++c) {
         if (ggml_node_get_use_count(cgraph, idx[c]) != 1) {
-            return -1;
+            { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 8, i); } return -1; }
         }
     }
     if (ggml_node_get_use_count(cgraph, idx[k]) != 2 || ggml_node_get_use_count(cgraph, idx[k + 1]) != 1 ||
             ggml_node_get_use_count(cgraph, idx[k + 2]) != 1 || ggml_node_get_use_count(cgraph, idx[k + 3]) != 1 ||
             ggml_node_get_use_count(cgraph, idx[k + 4]) != 1) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 9, i); } return -1; }
     }
     for (int q = k; q < k + 5; ++q) {
         if (cgraph->nodes[idx[q]]->flags & GGML_TENSOR_FLAG_OUTPUT) {
-            return -1;
+            { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 10, i); } return -1; }
         }
     }
     for (const ggml_tensor * l : leaves) {
         if (!ggml_cuda_fusion_inputs_ok(mm2, {}, { l })) {
-            return -1;
+            { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 11, i); } return -1; }
         }
     }
     if (!ggml_cuda_fusion_inputs_ok(mm2, {}, { query })) {
-        return -1;
+        { if (mixdbg) { fprintf(stderr, "mixreject %d at node %d\n", 12, i); } return -1; }
     }
     memcpy(&a.kq,  (const float *) sm->op_params + 0, sizeof(float));
     memcpy(&a.eps, (const float *) rms->op_params + 0, sizeof(float));
