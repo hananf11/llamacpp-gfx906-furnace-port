@@ -543,8 +543,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
 
+    // compact relative bias: only the tile kernel reads it (gfx906 port), the other kernels would ignore it
     if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
-        return BEST_FATTN_KERNEL_NONE;
+        static const bool off = getenv("GGML_CUDA_NO_FA_BIAS") != nullptr;
+        const ggml_tensor * Kb = dst->src[1];
+        const ggml_tensor * Vb = dst->src[2];
+        const ggml_tensor * Mb = dst->src[3];
+        // the tile kernel converts quantized K/V to F16 itself, so any K/V type works; head sizes are the ones the tile kernel has instances for
+        // the kv_rows form (src[5] lists the K/V rows) is not read by the tile kernel: refuse it
+        const bool ok = !off && Mb != nullptr && dst->src[5] == nullptr && (dst->src[0]->ne[2] / Kb->ne[2]) % 2 != 0 && Kb->ne[0] == Vb->ne[0] && (Kb->ne[0] == 64 || Kb->ne[0] == 128 || Kb->ne[0] == 256);
+        return ok ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
     }
 
     const ggml_tensor * KQV   = dst;
@@ -1180,7 +1188,7 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 #if defined(GGML_USE_HIP)
-    if (ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst)) {
+    if (!ggml_flash_attn_ext_has_indexed_bias(dst) && (ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst))) {
         return;
     }
 #endif // defined(GGML_USE_HIP)

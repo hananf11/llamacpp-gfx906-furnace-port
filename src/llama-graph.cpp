@@ -3122,7 +3122,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
              int64_t   n_kv_max,
                float   kq_scale,
-                 int   il) const {
+                 int   il,
+        ggml_tensor * bias_table,
+        ggml_tensor * bias_indices) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3167,6 +3169,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
+        if (bias_table) {
+            GGML_ASSERT(!kv_rows && bias_indices);
+            ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
+        }
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
@@ -3699,7 +3705,9 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
-            int       il) {
+            int       il,
+        ggml_tensor * bias_table = nullptr,
+        ggml_tensor * bias_indices = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3765,7 +3773,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, bias_table, bias_indices);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     gctx.cb(cur, "kqv_out", il);
 
@@ -4427,6 +4435,17 @@ ggml_tensor * llm_graph_context::build_attn(
     const int64_t n_stream = mask->ne[3];
     const int64_t n_head   = rel_bias->ne[0];
     const int64_t n_bucket = rel_bias->ne[1];
+
+    // prefill with flash attention: no per-head mask at all. The kernel adds table[bin[key, query], head, query] to the plain mask itself
+    // (compact bias), so the n_kv x n_tokens x n_head mask, its get_rows / copy / set_rows chain and its memory are gone.
+    // Decode and the 2-3 token verify steps keep the mask: they run the vec kernel on the quantized cache, the tile kernel would convert all of it.
+    static const bool compact_bias = getenv("LLAMA_INKLING_FA_BIAS") != nullptr;
+    if (compact_bias && cparams.flash_attn && n_tps >= 16 && mask->type == GGML_TYPE_F16) {
+        // [n_head, n_bucket, n_tokens] -> [n_bucket, n_head, n_tokens]
+        ggml_tensor * tab = ggml_cont(ctx0, ggml_permute(ctx0, rel_bias, 1, 0, 2, 3));
+        cb(tab, "rel_bias_compact", il);
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, mask, nullptr, sinks, nullptr, kq_scale, il, tab, rel_pos);
+    }
 
     // a mask per head, in the dense layout of the input mask and of its type (F16 for flash attention)
     ggml_tensor * kq_mask = nullptr;

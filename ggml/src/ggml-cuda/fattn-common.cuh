@@ -39,7 +39,9 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+                            const float * __restrict__ bias_tab, const int32_t * __restrict__ bias_idx, const int32_t n_bins,
+                            const int64_t bias_nb1, const int64_t bias_nb2, const int64_t idx_nb1);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -993,6 +995,9 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    // compact relative bias (ggml_flash_attn_ext_add_indexed_bias): table[indices[key, query], head, query] is added to the mask
+    const ggml_tensor * bias_t = ggml_flash_attn_ext_has_indexed_bias(dst) ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_i = ggml_flash_attn_ext_has_indexed_bias(dst) ? dst->src[7] : nullptr;
 
     ggml_tensor * KQV = dst;
 
@@ -1261,7 +1266,10 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        bias_t ? (const float *) bias_t->data : nullptr, bias_i ? (const int32_t *) bias_i->data : nullptr,
+        bias_t ? (int32_t) bias_t->ne[0] : 0, bias_t ? (int64_t) (bias_t->nb[1]/sizeof(float)) : 0, bias_t ? (int64_t) (bias_t->nb[2]/sizeof(float)) : 0,
+        bias_i ? (int64_t) (bias_i->nb[1]/sizeof(int32_t)) : 0
     );
     CUDA_CHECK(cudaGetLastError());
 

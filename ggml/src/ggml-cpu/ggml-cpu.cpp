@@ -422,7 +422,8 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_b
 }
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+    // upstream keeps the compact bias off the CPU backend in graphs; GGML_CPU_INDEXED_BIAS=1 lets test-backend-ops use the CPU implementation as the reference
+    if (ggml_flash_attn_ext_has_indexed_bias(op) && getenv("GGML_CPU_INDEXED_BIAS") == nullptr) {
         return false;
     }
 
