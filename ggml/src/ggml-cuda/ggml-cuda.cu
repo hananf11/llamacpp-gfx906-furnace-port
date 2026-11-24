@@ -4123,12 +4123,22 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
         static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
 
-        args.norm = true;
+        args.norm     = true;
+        args.norm_add = false;
+        static const bool no_norm_add = getenv("GGML_CUDA_NO_TOPK_NORM_ADD") != nullptr;
         for (const ggml_op op : norm_ops) {
-            if (nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+            bool ok = nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1];
+            // Inkling 2 (and DeepSeek-V4): weights / (sum + eps), a SCALE with scale 1 and a bias, where the others clamp the sum
+            if (!ok && op == GGML_OP_CLAMP && !no_norm_add && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1] &&
+                    ggml_get_op_params_f32(nodes[node_idx], 0) == 1.0f && ggml_get_op_params_f32(nodes[node_idx], 1) > 0.0f) {
+                ok = true;
+                args.norm_add = true;
+            }
+            if (ok) {
                 node_idx++;
             } else {
                 args.norm = false;
+                args.norm_add = false;
                 return true;
             }
         }
@@ -5786,7 +5796,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 if (args.norm) {
                     ops.insert(ops.end(),
-                               { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+                               { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_add ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
                     clamp = cgraph->nodes[i + ops.size() - 3];
                 }
                 if (args.scale) {

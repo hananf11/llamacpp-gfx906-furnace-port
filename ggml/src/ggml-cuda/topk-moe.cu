@@ -3,6 +3,7 @@
 #include "topk-moe.cuh"
 
 #include <cmath>
+#include <vector>
 #include <initializer_list>
 
 // Kernel config struct - passed by value to CUDA kernel
@@ -10,6 +11,7 @@ struct topk_moe_config {
     bool use_sigmoid;
     bool use_sqrt_softplus;
     bool with_norm;
+    bool norm_add;
     bool delayed_softmax;
     int  n_groups;
     int  n_group_used;
@@ -347,11 +349,19 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
-        const float inv_sum = 1.0f / wt_sum;
+        if (config.norm_add) {
+            // weights / (sum + eps): a true division, as the separate SCALE + DIV nodes compute it
+            wt_sum = wt_sum + clamp_val;
+            for (int i = 0; i < experts_per_thread; i++) {
+                output_weights[i] = output_weights[i] / wt_sum;
+            }
+        } else {
+            wt_sum              = max(wt_sum, clamp_val);
+            const float inv_sum = 1.0f / wt_sum;
 
-        for (int i = 0; i < experts_per_thread; i++) {
-            output_weights[i] *= inv_sum;
+            for (int i = 0; i < experts_per_thread; i++) {
+                output_weights[i] *= inv_sum;
+            }
         }
     }
 
@@ -491,6 +501,9 @@ static bool topk_moe_rank_applicable(ggml_backend_cuda_context & ctx, const int 
             n_expert_used > 64 || (n_expert != 256 && n_expert != 512)) {
         return false;
     }
+    if (config.with_norm && config.norm_add) {
+        return false;
+    }
     if (config.with_norm) {
         // the top k of n hold at least k/n of the softmax mass, so the clamp cannot bind
         return clamp_val <= (float) n_expert_used / (float) n_expert;
@@ -617,17 +630,28 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     float clamp_val = -INFINITY;
     if (clamp) {
-        clamp_val = ggml_get_op_params_f32(clamp, 0);
+        // a CLAMP holds its minimum at param 0; the SCALE-with-bias form holds the eps at param 1
+        clamp_val = ggml_get_op_params_f32(clamp, args.norm_add ? 1 : 0);
     }
 
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
+    config.norm_add          = args.norm_add;
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
 
+    // debug: GGML_CUDA_TOPK_DEBUG=1 prints the first row's inputs (logits, bias) and outputs (ids, weights); graphs must be off
+    static const bool dbg = getenv("GGML_CUDA_TOPK_DEBUG") != nullptr;
+    std::vector<float> dbg_logits, dbg_bias;
+    if (dbg && n_rows == 1) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        dbg_logits.resize(n_experts);
+        CUDA_CHECK(cudaMemcpy(dbg_logits.data(), logits_d, n_experts*sizeof(float), cudaMemcpyDeviceToHost));
+        if (bias_d) { dbg_bias.resize(n_experts); CUDA_CHECK(cudaMemcpy(dbg_bias.data(), bias_d, n_experts*sizeof(float), cudaMemcpyDeviceToHost)); }
+    }
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
@@ -635,6 +659,22 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         launch_topk_moe_cuda<false>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
     }
+    if (dbg && n_rows == 1) {
+        static int call = 0;
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        int32_t ih[64] = {0}; float wh[64] = {0};
+        const int n = std::min(n_expert_used, 64);
+        CUDA_CHECK(cudaMemcpy(ih, ids_d, n*sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(wh, weights_d, n*sizeof(float), cudaMemcpyDeviceToHost));
+        fprintf(stderr, "TOPK %d norm=%d add=%d scale=%g eps=%g bias=%d | OUT", call++, (int) with_norm, (int) args.norm_add, scale_val, clamp_val, (int) (bias != nullptr));
+        for (int i = 0; i < n; ++i) { fprintf(stderr, " %d:%.9g", ih[i], wh[i]); }
+        fprintf(stderr, " | LOGITS");
+        for (float v : dbg_logits) { fprintf(stderr, " %.9g", v); }
+        fprintf(stderr, " | BIAS");
+        for (float v : dbg_bias) { fprintf(stderr, " %.9g", v); }
+        fprintf(stderr, "\n");
+    }
+
 }
 
 bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
