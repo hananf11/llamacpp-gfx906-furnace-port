@@ -2515,6 +2515,9 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+        // built once per graph and shared by the attention visits: the zero sink logits, and the bias table with its zero bucket per physical layer
+        ggml_tensor *              zero_sinks = nullptr;
+        std::vector<ggml_tensor *> rel_bias_pad;
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
