@@ -4439,7 +4439,7 @@ ggml_tensor * llm_graph_context::build_attn(
     // prefill with flash attention: no per-head mask at all. The kernel adds table[bin[key, query], head, query] to the plain mask itself
     // (compact bias), so the n_kv x n_tokens x n_head mask, its get_rows / copy / set_rows chain and its memory are gone.
     // Decode and the 2-3 token verify steps keep the mask: they run the vec kernel on the quantized cache, the tile kernel would convert all of it.
-    static const bool compact_bias = getenv("LLAMA_INKLING_FA_BIAS") != nullptr;
+    static const bool compact_bias = getenv("LLAMA_INKLING_NO_FA_BIAS") == nullptr; // on by default, LLAMA_INKLING_NO_FA_BIAS=1 keeps the per-head mask
     if (compact_bias && cparams.flash_attn && n_tps >= 16 && mask->type == GGML_TYPE_F16) {
         // [n_head, n_bucket, n_tokens] -> [n_bucket, n_head, n_tokens]
         ggml_tensor * tab = ggml_cont(ctx0, ggml_permute(ctx0, rel_bias, 1, 0, 2, 3));
