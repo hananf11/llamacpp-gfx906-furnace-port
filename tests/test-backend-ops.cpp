@@ -10843,6 +10843,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     std::default_random_engine rng(0);
 
+    // gfx906 q4_0 flash decoding (INKLING-FA-DEC-Q4): 24 heads, 8 KV heads, D=128, 1 token, sinks, a shared mask and a per-head mask, around the 4096-key switch and the chunk boundaries
+    for (int64_t kv : { 4096, 4097, 4352, 5000, 8192, 16384, 33024 }) {
+        for (int64_t mh : { 1, 24 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 0, 0, mh));
+        }
+    }
     // unary ops
     // TODO: add GGML_UNARY_OP_SOFTPLUS test that is sensitive to using `log1p(exp(x))` vs `log(exp(x) + 1)`
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -14570,7 +14576,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // Inkling 2 Mini full-attention decode at depth (INKLING-ATTN): 24 heads, 8 KV heads, D=128, 1 token, per-head mask, sinks, q8_0/q4_0/f16 KV
-    for (int64_t kv : { 4096, 16384, 32768 }) {
+    for (int64_t kv : { 4096, 16384, 32768, 65536, 131072 }) {
         for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, kt, kt, {0, 1, 2, 3}, true, false, 0, 0, 24));
         }
