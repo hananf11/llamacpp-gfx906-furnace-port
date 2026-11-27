@@ -283,9 +283,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
+    // a [n_embd, n_tokens] slice of a stacked tensor: one token is already contiguous in memory, so the copy is skipped there
+    // (LLAMA_INKLING_KEEP_CONT=1 keeps it)
+    static const bool keep_cont = getenv("LLAMA_INKLING_KEEP_CONT") != nullptr;
+    auto slice = [&](ggml_tensor * stacked, int idx) {
+        ggml_tensor * v = ggml_view_2d(ctx0, stacked, n_embd, n_tokens, stacked->nb[2], idx*stacked->nb[1]);
+        return (!keep_cont && ggml_is_contiguous(v)) ? v : ggml_cont(ctx0, v);
+    };
+
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        return slice(messages, ctrl);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -299,7 +307,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+            inputs[j] = slice(mixed, is_swa ? 0 : j);
         }
     }
 
