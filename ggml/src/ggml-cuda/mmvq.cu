@@ -1265,7 +1265,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false) ||
-                    type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q4_0;
+                    type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL;
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
@@ -1279,7 +1279,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
             };
 
             static const bool off_q40 = getenv("GGML_CUDA_NO_Q40_WARPS4") != nullptr;
-            if (type == GGML_TYPE_Q4_0 && has_ids && ncols_x >= 2048 && !off_q40) {
+            static const bool off_iq4 = getenv("GGML_CUDA_NO_IQ4NL_WARPS4") != nullptr;
+            if (((type == GGML_TYPE_Q4_0 && !off_q40) || (type == GGML_TYPE_IQ4_NL && !off_iq4)) && has_ids && ncols_x >= 2048) {
                 // Inkling Q4_0 experts, gate_up K=2304: 4 rows per block, one warp each (small_k makes rows == nwarps): 65.8 -> 53.3 us
                 launch(std::true_type{}, std::true_type{});
             } else if (should_use_small_k(c_ncols_dst)) {

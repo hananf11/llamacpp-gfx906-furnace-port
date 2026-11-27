@@ -10832,6 +10832,10 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    for (int n : { 1, 2, 3, 4, 8 }) { // Inkling 2 Fast IQ4_NL experts (Lucebox file): gate_up K=2304, down K=1152
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
     for (int n : { 1, 2, 3, 4, 5, 8 }) { // Inkling 2 Q4_0 experts (requantised file): gate_up K=2304, down K=1152
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
