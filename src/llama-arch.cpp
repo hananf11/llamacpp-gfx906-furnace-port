@@ -367,9 +367,6 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ATTENTION_LOG_SCALE_FLOOR,              "%s.attention.log_scale_floor"              },
     { LLM_KV_ATTENTION_LOG_SCALE_ALPHA,              "%s.attention.log_scale_alpha"              },
 
-    { LLM_KV_LOOP_START,                             "%s.loop.start"                             },
-    { LLM_KV_LOOP_END,                               "%s.loop.end"                               },
-    { LLM_KV_LOOP_COUNT,                             "%s.loop.count"                             },
     { LLM_KV_MHC_START,                              "%s.mhc.start"                              },
     { LLM_KV_MHC_END,                                "%s.mhc.end"                                },
     { LLM_KV_MHC_STREAMS,                            "%s.mhc.streams"                            },
