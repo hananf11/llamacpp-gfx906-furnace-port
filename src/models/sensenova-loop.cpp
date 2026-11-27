@@ -125,6 +125,16 @@ llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::bu
         for (int i = 0; i < 4; ++i) {
             result.mix[i] = row(4 + i);
         }
+        static const bool no_fused = getenv("LLAMA_SN_NO_FUSED_MHC") != nullptr;
+        if (!no_fused) {
+            ggml_tensor * mix_logits = ggml_view_2d(ctx0, logits, 4, a->ne[1], logits->nb[1], 4*logits->nb[0]);
+            ggml_tensor * mixes = ggml_mhc_sinkhorn(ctx0, mix_logits, (int32_t) hparams.mhc_iterations);
+            for (int i = 0; i < 4; ++i) {
+                result.mix[i] = ggml_view_2d(ctx0, mixes, 1, a->ne[1], mixes->nb[1], i*mixes->nb[0]);
+            }
+            cb(result.input, "mhc_input", il);
+            return result;
+        }
         auto normalize = [&](ggml_tensor * & x, ggml_tensor * & y) {
             // Two-element log-softmax, without exponentiating the unnormalized logits.
             ggml_tensor * delta = ggml_sub(ctx0, x, y);

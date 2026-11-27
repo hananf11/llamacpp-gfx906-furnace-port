@@ -4745,6 +4745,40 @@ struct test_dsv4_hc : public test_case {
     }
 };
 
+struct test_mhc_sinkhorn : public test_case {
+    const int64_t n_tokens;
+    const int32_t n_iter;
+    const float   scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MHC_SINKHORN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_tokens, n_iter, scale);
+    }
+
+    test_mhc_sinkhorn(int64_t n_tokens = 1, int32_t n_iter = 20, float scale = 2.0f)
+        : n_tokens(n_tokens), n_iter(n_iter), scale(scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // like the model: an [8, n_tokens] logits tensor, the mixes are the last four rows seen through a strided view
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, n_tokens);
+        ggml_set_name(logits, "logits");
+        ggml_tensor * view = ggml_view_2d(ctx, logits, 4, n_tokens, logits->nb[1], 4*logits->nb[0]);
+        ggml_tensor * out = ggml_mhc_sinkhorn(ctx, view, n_iter);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -scale, scale);
+        }
+    }
+};
+
 struct test_dsv4_hc_comb : public test_dsv4_hc {
     const int64_t n_tokens;
     const int32_t n_iter;
@@ -10940,6 +10974,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
 
+    for (float sc : { 0.5f, 2.0f, 8.0f }) {
+        for (int64_t nt : { 1, 2, 17, 513 }) {
+            test_cases.emplace_back(new test_mhc_sinkhorn(nt, 20, sc));
+        }
+    }
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));

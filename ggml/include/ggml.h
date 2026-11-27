@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_MHC_SINKHORN,
 
         GGML_OP_UNARY,
 
@@ -2506,6 +2507,14 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * post,
             struct ggml_tensor  * comb);
+
+    // mHC (SenseNova Loop) routing: a [4, n_tokens] f32 holds the four mix logits of one token (x00, x01, x10, x11 in the order the graph uses).
+    // Per token: n_iter rounds of the log-space pair normalisations (0,1) (2,3) (0,2) (1,3), then exp. Result [4, n_tokens] f32.
+    //   normalize(x, y): d = x - y; x = -softplus(-d); y = -softplus(d)      (softplus(v) = v > 20 ? v : log1p(exp(v)))
+    GGML_API struct ggml_tensor * ggml_mhc_sinkhorn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int32_t               n_iter);
 
     // top-k sparse attention mask: keep the mask cells of the live picks and the extra cells, set the rest to -inf
     //

@@ -12553,3 +12553,42 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// ggml_compute_forward_mhc_sinkhorn
+
+static inline float ggml_mhc_softplus(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+static inline void ggml_mhc_normalize(float & x, float & y) {
+    const float d = x - y;
+    x = -ggml_mhc_softplus(-d);
+    y = -ggml_mhc_softplus(d);
+}
+
+void ggml_compute_forward_mhc_sinkhorn(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int32_t n_iter   = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_tokens = src0->ne[1];
+
+    for (int64_t it = params->ith; it < n_tokens; it += params->nth) {
+        float m[4];
+        for (int i = 0; i < 4; ++i) {
+            m[i] = *(const float *) ((const char *) src0->data + i*src0->nb[0] + it*src0->nb[1]);
+        }
+        for (int32_t k = 0; k < n_iter; ++k) {
+            ggml_mhc_normalize(m[0], m[1]);
+            ggml_mhc_normalize(m[2], m[3]);
+            ggml_mhc_normalize(m[0], m[2]);
+            ggml_mhc_normalize(m[1], m[3]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            *(float *) ((char *) dst->data + i*dst->nb[0] + it*dst->nb[1]) = expf(m[i]);
+        }
+    }
+}

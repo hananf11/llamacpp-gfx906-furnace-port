@@ -353,3 +353,55 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
 }
+
+// SenseNova Loop mHC routing: every Sinkhorn iteration and the final exp for one token, in one thread (was ~480 tiny kernels per route)
+
+static __device__ __forceinline__ float mhc_softplus(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+static __device__ __forceinline__ void mhc_normalize(float & x, float & y) {
+    const float d = x - y;
+    x = -mhc_softplus(-d);
+    y = -mhc_softplus(d);
+}
+
+static __global__ void mhc_sinkhorn_f32(
+        const float * x, float * dst, int64_t n_tokens,
+        int64_t sx0, int64_t sx1, int64_t sd0, int64_t sd1, int32_t n_iter) {
+    const int64_t it = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (it >= n_tokens) {
+        return;
+    }
+    float m0 = x[0*sx0 + it*sx1];
+    float m1 = x[1*sx0 + it*sx1];
+    float m2 = x[2*sx0 + it*sx1];
+    float m3 = x[3*sx0 + it*sx1];
+    for (int32_t k = 0; k < n_iter; ++k) {
+        mhc_normalize(m0, m1);
+        mhc_normalize(m2, m3);
+        mhc_normalize(m0, m2);
+        mhc_normalize(m1, m3);
+    }
+    dst[0*sd0 + it*sd1] = expf(m0);
+    dst[1*sd0 + it*sd1] = expf(m1);
+    dst[2*sd0 + it*sd1] = expf(m2);
+    dst[3*sd0 + it*sd1] = expf(m3);
+}
+
+void ggml_cuda_op_mhc_sinkhorn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[0] == 4);
+
+    const int64_t n_tokens = src0->ne[1];
+    const int32_t n_iter   = ggml_get_op_params_i32(dst, 0);
+
+    const int block = 64;
+    const int grid  = (int) ((n_tokens + block - 1) / block);
+    mhc_sinkhorn_f32<<<grid, block, 0, ctx.stream()>>>(
+            (const float *) src0->data, (float *) dst->data, n_tokens,
+            src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float),
+            dst->nb[0] / sizeof(float),  dst->nb[1] / sizeof(float), n_iter);
+}
