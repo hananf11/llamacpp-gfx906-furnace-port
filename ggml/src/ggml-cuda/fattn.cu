@@ -5,6 +5,7 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "fattn-gcn-dec-q4.cuh"
+#include "fattn-gcn-dec-q8.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -1189,7 +1190,7 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 #if defined(GGML_USE_HIP)
-    if (!ggml_flash_attn_ext_has_indexed_bias(dst) && (ggml_cuda_gcn_fa_dec_q4(ctx, dst) || ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst))) {
+    if (!ggml_flash_attn_ext_has_indexed_bias(dst) && (ggml_cuda_gcn_fa_dec_q4(ctx, dst) || ggml_cuda_gcn_fa_dec_q8(ctx, dst) || ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst))) {
         return;
     }
 #endif // defined(GGML_USE_HIP)

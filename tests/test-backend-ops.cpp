@@ -10853,6 +10853,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 0, 0, mh));
         }
     }
+    // gfx906 q8_0 flash decoding, head size 256 (SWIFT-FA-DEC-Q8): 24 heads, 4 KV heads, 1 token, a shared mask, with and without sinks, around the 2048-key switch and the chunk boundaries
+    for (int64_t kv : { 2048, 2049, 2304, 4096, 5000, 8192, 16384, 33024 }) {
+        for (bool sinks : { false, true }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
     // unary ops
     // TODO: add GGML_UNARY_OP_SOFTPLUS test that is sensitive to using `log1p(exp(x))` vs `log(exp(x) + 1)`
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -14583,6 +14589,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : { 4096, 16384, 32768, 65536, 131072 }) {
         for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32, kt, kt, {0, 1, 2, 3}, true, false, 0, 0, 24));
+        }
+    }
+    // Swift (Qwen3.8 27B) full-attention decode at depth (SWIFT-ATTN): 24 heads, 4 KV heads, D=256, 1 token, shared mask, sinks off/on, q8_0/f16 KV
+    for (int64_t kv : { 4096, 16384, 32768, 65536, 131072 }) {
+        for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, kt, kt));
         }
     }
     // Inkling 2 Mini expert shapes at prefill ubatch sizes (INKLING-PREFILL): 128 experts, 8 used
