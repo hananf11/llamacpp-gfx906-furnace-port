@@ -1,6 +1,34 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
+// gfx9 head-size-256, 8-column tile config (Tiel decode: GQA 8, one query; also 3-query verify steps): compile-time knobs, defaults are the stock numbers
+#ifndef TL8_NT
+#define TL8_NT 256
+#endif
+#ifndef TL8_OCC
+#define TL8_OCC 2
+#endif
+#ifndef TL8_FA
+#define TL8_FA 64
+#endif
+#ifndef TL8_K
+#define TL8_K 128
+#endif
+
+// same for the 32-column config: 3-query MTP verify steps at GQA 8 (24 columns) and prefill land here (gfx9 only; this also moves head size 256 prefill for every model with it)
+#ifndef TL32_NT
+#define TL32_NT 256
+#endif
+#ifndef TL32_OCC
+#define TL32_OCC 2
+#endif
+#ifndef TL32_FA
+#define TL32_FA 64
+#endif
+#ifndef TL32_K
+#define TL32_K 64   // was 32 (stock): 3-query decode attention -4.8% per call at 64k-131k keys, Tiel prefill pp512 @ 32k depth +3.7%; 48 / 96 / 128 are slower (mi50-perf sweep 2026-11-29)
+#endif
+
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
 
@@ -214,9 +242,9 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  2, 256, 2, 128,  64)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  4, 256, 2,  64, 128)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 2,  64, 128)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, TL8_NT, TL8_OCC, TL8_FA, TL8_K)
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 16, 256, 2,  32, 128)
-    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 2,  64,  32)
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 32, TL32_NT, TL32_OCC, TL32_FA, TL32_K)
 
     GGML_CUDA_FATTN_TILE_CONFIG_CASE(320, 256, 32, 512, 1, 128,  64)
 
