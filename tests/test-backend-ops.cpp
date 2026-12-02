@@ -10893,6 +10893,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
         }
     }
+    // same kernel, 8:1 variant (TIEL-FA-DEC-Q8): head size 256, 16 Q heads over 2 KV heads
+    for (int64_t kv : { 2048, 2304, 4096, 5000, 8192, 33024 }) {
+        for (bool sinks : { false, true }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
     // gfx906 f16 flash decoding for 1-3 queries, head size 256 (TIEL-FA-DEC-F16): 16 heads, 2 KV heads, a shared mask row per query, with and without sinks, around the 2048-key switch and chunk boundaries
     for (int64_t kv : { 2048, 2049, 2304, 4096, 5000, 8192, 16384, 33024 }) {
         for (int64_t nb : { 1, 2, 3 }) {
@@ -14643,6 +14649,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int64_t nb : { 1, 3 }) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         }
+    }
+    // Tiel (35B-A3B) full-attention decode at depth (TIEL-ATTN): 16 heads, 2 KV heads, D=256, 1 token, q8_0 KV
+    for (int64_t kv : { 4096, 16384, 32768, 65536, 131072 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     }
     // Swift (Qwen3.8 27B) full-attention decode at depth (SWIFT-ATTN): 24 heads, 4 KV heads, D=256, 1 token, shared mask, sinks off/on, q8_0/f16 KV
     for (int64_t kv : { 4096, 16384, 32768, 65536, 131072 }) {
