@@ -14685,6 +14685,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 201024, 1, 2304, {1, 1}, {1, 1})); // output head
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 1, 2304, {1, 1}, {1, 1}));     // router
+    // Tiel (qwen35moe) router shape, 1 token: 256 experts over a 2048-wide hidden. f32 is what the
+    // GGUF ships; Q8_0 is the candidate. ROUTERQ8
+    for (ggml_type rt : { GGML_TYPE_F32, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_mul_mat(rt, GGML_TYPE_F32, 256, 1, 2048, {1, 1}, {1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 16, 2304, {1, 1}, {1, 1}));   // the 16x1025 outlier shape
 
     return test_cases;
