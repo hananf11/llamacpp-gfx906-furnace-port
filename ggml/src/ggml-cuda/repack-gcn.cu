@@ -6062,7 +6062,19 @@ void ggml_cuda_mul_mat_repacked_fused_glu(ggml_backend_cuda_context & ctx,
         xs_eff = (uint32_t) x_stride;
     }
     static const bool glu16 = getenv("GGML_CUDA_NO_Q4K_GLU16") == nullptr;
-    if (glu16 && ne00 == 2560) {
+    static const bool glu16_2048 = getenv("GGML_CUDA_Q4K_GLU16_2048") != nullptr;
+    if (glu16 && (ne00 == 2560 || (glu16_2048 && ne00 == 2048))) {
+        // ITERS = K/512 (LANES = 16 lanes per row, 32 weights per block). The gate was
+        // K = 2560 only (the model it was tuned on), leaving the 35B-A3B / 26B K = 2048
+        // experts on the generic path; extending it was measured and LOSES: Tiel 8k,
+        // MTP k = 2, same binary, 100.5 / 112.8 tok/s versus 120.9 / 121.2 base
+        // (2 reps each, acceptance drifting 56/116 vs 73/106). At ne1 = 512 the 16-row
+        // block yields 32 blocks per expert where the generic one-row-per-wave path
+        // yields 128, so it starves the card; that is the whole story, not the K.
+        // The gate stays for a retest on a model with a larger ne1.
+        static const bool glu16_k2048 = getenv("GGML_CUDA_Q4K_GLU16_2048") != nullptr;
+        const int iters16 = (int) (ne00 / 512);
+        GGML_ASSERT(iters16 == 4 || iters16 == 5);
         static const bool no_glu16_q8 = getenv("GGML_CUDA_NO_GLU16_Q8") != nullptr;
         if (!no_glu16_q8 && n_tokens == 1 && ne01 % QK8_1 == 0) {
             // the down projection reads this output: emit its q8_1 blocks here, no quantize launch
@@ -6070,14 +6082,24 @@ void ggml_cuda_mul_mat_repacked_fused_glu(ggml_backend_cuda_context & ctx,
             block_q8_1 * yq = (block_q8_1 *) ggml_cuda_repack_xq_emit_target(ctx, ctx.cur_cgraph, dst, &yq_stride);
             if (yq != nullptr && yq_stride >= ne01 / QK8_1) {
                 const dim3 grid32(ne01 / QK8_1, n_assign, 1);
-                mul_mat_vec_q4k_repacked_glu16_q8<5><<<grid32, 512, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
-                    ids_d, expert_stride, xs_eff, dst_s1, yq, (uint32_t) yq_stride);
+                if (iters16 == 4) {
+                    mul_mat_vec_q4k_repacked_glu16_q8<4><<<grid32, 512, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
+                        ids_d, expert_stride, xs_eff, dst_s1, yq, (uint32_t) yq_stride);
+                } else {
+                    mul_mat_vec_q4k_repacked_glu16_q8<5><<<grid32, 512, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
+                        ids_d, expert_stride, xs_eff, dst_s1, yq, (uint32_t) yq_stride);
+                }
                 return;
             }
         }
         const dim3 grid16((ne01 + 15) / 16, n_assign, 1);
-        mul_mat_vec_q4k_repacked_glu16<5><<<grid16, 256, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
-            ids_d, expert_stride, xs_eff, dst_s1);
+        if (iters16 == 4) {
+            mul_mat_vec_q4k_repacked_glu16<4><<<grid16, 256, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
+                ids_d, expert_stride, xs_eff, dst_s1);
+        } else {
+            mul_mat_vec_q4k_repacked_glu16<5><<<grid16, 256, 0, stream>>>(wu, wg, xq, dst_d, (uint32_t) ne01, glu_op,
+                ids_d, expert_stride, xs_eff, dst_s1);
+        }
         return;
     }
     // one row per wave: the 2-row kernel needs 51 VGPRs (4 waves/SIMD) and is
