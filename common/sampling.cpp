@@ -363,6 +363,10 @@ struct common_sampler * common_sampler_init(
                             c_breakers.push_back(str.c_str());
                         }
                         samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+                    } break;
+                case COMMON_SAMPLER_TYPE_LOOP:
+                    {
+                        samplers.push_back(llama_sampler_init_loop(params.loop_window, params.loop_max_period, params.loop_min_repeats, params.loop_min_same));
                     }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
@@ -960,6 +964,7 @@ char common_sampler_type_to_chr(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return 'i';
         case COMMON_SAMPLER_TYPE_PENALTIES:   return 'e';
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return 'a';
+        case COMMON_SAMPLER_TYPE_LOOP:        return 'l';
         default : return '?';
     }
 }
@@ -977,6 +982,7 @@ std::string common_sampler_type_to_str(enum common_sampler_type cnstr) {
         case COMMON_SAMPLER_TYPE_INFILL:      return "infill";
         case COMMON_SAMPLER_TYPE_PENALTIES:   return "penalties";
         case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  return "adaptive_p";
+        case COMMON_SAMPLER_TYPE_LOOP:        return "loop";
         default : return "";
     }
 }
@@ -987,6 +993,7 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
         // canonical sampler name mapping
         std::unordered_map<std::string, common_sampler_type> canonical_name_map {
             { "dry",         COMMON_SAMPLER_TYPE_DRY         },
+            { "loop",        COMMON_SAMPLER_TYPE_LOOP        },
             { "top_k",       COMMON_SAMPLER_TYPE_TOP_K       },
             { "top_p",       COMMON_SAMPLER_TYPE_TOP_P       },
             { "top_n_sigma", COMMON_SAMPLER_TYPE_TOP_N_SIGMA },
@@ -1046,6 +1053,7 @@ std::vector<common_sampler_type> common_sampler_types_from_names(const std::vect
 std::vector<common_sampler_type> common_sampler_types_from_chars(const std::string & chars) {
     std::unordered_map<char, common_sampler_type> sampler_name_map = {
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_DRY),         COMMON_SAMPLER_TYPE_DRY },
+        { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_LOOP),        COMMON_SAMPLER_TYPE_LOOP },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_TOP_K),       COMMON_SAMPLER_TYPE_TOP_K },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_TYPICAL_P),   COMMON_SAMPLER_TYPE_TYPICAL_P },
         { common_sampler_type_to_chr(COMMON_SAMPLER_TYPE_TOP_P),       COMMON_SAMPLER_TYPE_TOP_P },

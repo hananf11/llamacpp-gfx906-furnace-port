@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -335,10 +336,69 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+
+static void test_loop() {
+    // period-1 loop: the same token 12+ times -> that token is banned
+    {
+        llama_sampler * smpl = llama_sampler_init_loop(64, 32, 4, 12);
+        for (int i = 0; i < 14; ++i) {
+            llama_sampler_accept(smpl, 7);
+        }
+        sampler_tester tester(16);
+        llama_sampler_apply(smpl, &tester.cur_p);
+        assert(tester.cur_p.data[7].logit == -INFINITY);
+        assert(tester.cur_p.data[8].logit != -INFINITY);
+        llama_sampler_free(smpl);
+    }
+    // short run of identical tokens must NOT fire (legitimate code, e.g. "))))" or a brace run)
+    {
+        llama_sampler * smpl = llama_sampler_init_loop(64, 32, 4, 12);
+        for (int i = 0; i < 6; ++i) {
+            llama_sampler_accept(smpl, 7);
+        }
+        sampler_tester tester(16);
+        llama_sampler_apply(smpl, &tester.cur_p);
+        assert(tester.cur_p.data[7].logit != -INFINITY);
+        llama_sampler_free(smpl);
+    }
+    // period-3 loop repeated 4 times -> the token that continues it is banned
+    {
+        llama_sampler * smpl = llama_sampler_init_loop(64, 32, 4, 12);
+        const llama_token pat[3] = { 1, 2, 3 };
+        for (int r = 0; r < 5; ++r) {
+            for (llama_token t : pat) {
+                llama_sampler_accept(smpl, t);
+            }
+        }
+        sampler_tester tester(16);
+        llama_sampler_apply(smpl, &tester.cur_p);
+        // last tokens are 1,2,3 -> continuing the pattern means the next would be 1
+        assert(tester.cur_p.data[1].logit == -INFINITY);
+        assert(tester.cur_p.data[2].logit != -INFINITY);
+        llama_sampler_free(smpl);
+    }
+    // plenty of varied text must not trigger anything
+    {
+        llama_sampler * smpl = llama_sampler_init_loop(64, 32, 4, 12);
+        for (int i = 0; i < 60; ++i) {
+            llama_sampler_accept(smpl, (llama_token) (i * 7 % 61));
+        }
+        sampler_tester tester(128);
+        llama_sampler_apply(smpl, &tester.cur_p);
+        for (size_t i = 1; i < tester.cur_p.size; ++i) {   // token 0 has logit log(0) = -inf by construction
+            assert(tester.cur_p.data[i].logit != -INFINITY);
+        }
+        llama_sampler_free(smpl);
+    }
+    printf("loop breaker: ok\n");
+}
+
 int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+
+    test_loop();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

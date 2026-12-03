@@ -1595,6 +1595,13 @@ extern "C" {
                           const char ** seq_breakers,
                               size_t    num_breakers);
 
+// Loop breaker: if the last `window` tokens contain a strictly periodic run - a single token
+// repeated at least `min_same` times, or a period p <= max_period repeated `min_repeats`
+// times - ban the one token that would continue the pattern. It is a ban rather than a stop,
+// so the model escapes the loop and keeps writing. Fires only on degenerate output, so it
+// costs nothing on normal text. window <= 0 or min_repeats < 2 disables it.
+LLAMA_API struct llama_sampler * llama_sampler_init_loop(int32_t window, int32_t max_period, int32_t min_repeats, int32_t min_same);
+
     /// adaptive-p: select tokens near a configurable target probability over time.
     ///
     /// the adaptive-p sampler transforms the token probability distribution to favor tokens

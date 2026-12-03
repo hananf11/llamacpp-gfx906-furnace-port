@@ -4379,3 +4379,140 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
 }
+
+// ---- loop breaker ----------------------------------------------------------
+//
+// Degenerate repetition ("the the the ..." running to n_predict) is a sampler-side failure
+// that no existing sampler targets cheaply: repeat-penalty changes too many tokens and breaks
+// speculative drafts, DRY penalises long sequences and costs throughput. This sampler looks for
+// a strictly periodic run and bans the single token that would extend it, which is enough for
+// the model to leave the loop while leaving every other token untouched.
+struct llama_sampler_loop {
+    const int32_t window;
+    const int32_t max_period;
+    const int32_t min_repeats;
+    const int32_t min_same;
+
+    std::vector<llama_token> prev;
+};
+
+// vtable first needs the function prototypes
+static const char *           llama_sampler_loop_name  (const struct llama_sampler * smpl);
+static void                   llama_sampler_loop_accept(      struct llama_sampler * smpl, llama_token token);
+static void                   llama_sampler_loop_apply (      struct llama_sampler * smpl, llama_token_data_array * cur_p);
+static void                   llama_sampler_loop_reset (      struct llama_sampler * smpl);
+static struct llama_sampler * llama_sampler_loop_clone (const struct llama_sampler * smpl);
+static void                   llama_sampler_loop_free  (      struct llama_sampler * smpl);
+
+static struct llama_sampler_i llama_sampler_loop_i = {
+    /* .name              = */ llama_sampler_loop_name,
+    /* .accept            = */ llama_sampler_loop_accept,
+    /* .apply             = */ llama_sampler_loop_apply,
+    /* .reset             = */ llama_sampler_loop_reset,
+    /* .clone             = */ llama_sampler_loop_clone,
+    /* .free              = */ llama_sampler_loop_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ nullptr,
+};
+
+
+
+static const char * llama_sampler_loop_name(const struct llama_sampler * /*smpl*/) {
+    return "loop";
+}
+
+static void llama_sampler_loop_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_loop *) smpl->ctx;
+    ctx->prev.push_back(token);
+    if ((int32_t) ctx->prev.size() > ctx->window) {
+        ctx->prev.erase(ctx->prev.begin());
+    }
+}
+
+static void llama_sampler_loop_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    auto * ctx = (llama_sampler_loop *) smpl->ctx;
+    const int32_t n = (int32_t) ctx->prev.size();
+
+    llama_token ban = -1;
+
+    // period 1 (the same token over and over) needs a longer run: a few identical tokens are
+    // normal in code and prose (closing braces, blank lines, separators)
+    if (n >= ctx->min_same) {
+        bool same = true;
+        for (int32_t i = n - ctx->min_same + 1; i < n; ++i) {
+            if (ctx->prev[i] != ctx->prev[n - 1]) { same = false; break; }
+        }
+        if (same) {
+            ban = ctx->prev[n - 1];
+        }
+    }
+
+    // period >= 2
+    if (ban < 0) {
+        for (int32_t p = 2; p <= ctx->max_period; ++p) {
+            if (p * ctx->min_repeats > n) {
+                break;
+            }
+            bool periodic = true;
+            for (int32_t i = n - p * ctx->min_repeats; i < n && periodic; ++i) {
+                if (ctx->prev[i] != ctx->prev[i - p]) {
+                    periodic = false;
+                }
+            }
+            if (periodic) {
+                ban = ctx->prev[n - p];
+                break;
+            }
+        }
+    }
+
+    if (ban < 0) {
+        return;
+    }
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        if (cur_p->data[i].id == ban) {
+            cur_p->data[i].logit = -INFINITY;
+            cur_p->sorted = false;
+        }
+    }
+}
+
+static void llama_sampler_loop_reset(struct llama_sampler * smpl) {
+    auto * ctx = (llama_sampler_loop *) smpl->ctx;
+    ctx->prev.clear();
+}
+
+static struct llama_sampler * llama_sampler_loop_clone(const struct llama_sampler * smpl) {
+    const auto * ctx = (const llama_sampler_loop *) smpl->ctx;
+    auto * result = new llama_sampler_loop {
+        /* .window      = */ ctx->window,
+        /* .max_period  = */ ctx->max_period,
+        /* .min_repeats = */ ctx->min_repeats,
+        /* .min_same    = */ ctx->min_same,
+        /* .prev        = */ ctx->prev,
+    };
+    return llama_sampler_init(&llama_sampler_loop_i, result);
+}
+
+static void llama_sampler_loop_free(struct llama_sampler * smpl) {
+    delete (llama_sampler_loop *) smpl->ctx;
+}
+
+
+struct llama_sampler * llama_sampler_init_loop(int32_t window, int32_t max_period, int32_t min_repeats, int32_t min_same) {
+    if (window <= 0 || min_repeats < 2 || max_period < 2) {
+        return llama_sampler_init_empty("?loop");
+    }
+    auto * ctx = new llama_sampler_loop {
+        /* .window      = */ window,
+        /* .max_period  = */ max_period,
+        /* .min_repeats = */ min_repeats,
+        /* .min_same    = */ std::max(min_same, min_repeats),
+        /* .prev        = */ {},
+    };
+    return llama_sampler_init(&llama_sampler_loop_i, ctx);
+}

@@ -2148,6 +2148,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling());
     add_opt(common_arg(
+        {"--loop-min-repeats"}, "N",
+        string_format("ban the token that would continue a repetition found in the last --loop-window tokens (default: %d, < 2 disables)", params.sampling.loop_min_repeats),
+        [](common_params & params, int value) {
+            params.sampling.loop_min_repeats = value;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--loop-max-period"}, "N",
+        string_format("longest repetition period the loop breaker considers (default: %d)", params.sampling.loop_max_period),
+        [](common_params & params, int value) {
+            params.sampling.loop_max_period = value;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--loop-window"}, "N",
+        string_format("how many recent tokens the loop breaker inspects (default: %d)", params.sampling.loop_window),
+        [](common_params & params, int value) {
+            params.sampling.loop_window = value;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--loop-min-same"}, "N",
+        string_format("identical tokens in a row that count as a period-1 loop (default: %d)", params.sampling.loop_min_same),
+        [](common_params & params, int value) {
+            params.sampling.loop_min_same = value;
+        }
+    ).set_sampling());
+    add_opt(common_arg(
         {"--dry-penalty-last-n"}, "N",
         string_format("set DRY penalty for the last n tokens (default: %d, 0 = disable)", params.sampling.dry_penalty_last_n),
         [](common_params & params, int value) {
