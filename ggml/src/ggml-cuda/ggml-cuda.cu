@@ -3577,6 +3577,12 @@ static bool ggml_cuda_graph_debug_enabled() {
 }
 
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+    // measurement hook: GGML_CUDA_NO_GRAPHS=1 forces individual kernel launches so a
+    // profiler can see the decode step (graph replays are opaque to rocprofv3).
+    static const bool force_off = getenv("GGML_CUDA_NO_GRAPHS") != nullptr;
+    if (force_off) {
+        return false;
+    }
 
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
