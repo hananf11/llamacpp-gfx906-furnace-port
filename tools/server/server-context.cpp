@@ -5633,6 +5633,40 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
+// Reasoning-effort values a chat template accepts, read out of the template itself: models like
+// Qwen4 guard with `reasoning_effort not in ('xhigh', 'high', 'low', 'off')` and raise otherwise,
+// so a client that has no per-model configuration can discover the set from GET /props instead of
+// learning it from a 500 on its first request.
+static std::vector<std::string> parse_reasoning_efforts(const std::string & tmpl) {
+    std::vector<std::string> out;
+    const std::string key  = "reasoning_effort";
+    const std::string mark = "not in (";
+    size_t pos = 0;
+    while ((pos = tmpl.find(key, pos)) != std::string::npos) {
+        const size_t p = tmpl.find(mark, pos);
+        if (p != std::string::npos && p - pos < 240) {
+            const size_t e = tmpl.find(')', p);
+            if (e != std::string::npos) {
+                const std::string list = tmpl.substr(p + mark.size(), e - p - mark.size());
+                size_t i = 0;
+                while ((i = list.find('\'', i)) != std::string::npos) {
+                    const size_t j = list.find('\'', i + 1);
+                    if (j == std::string::npos) {
+                        break;
+                    }
+                    out.push_back(list.substr(i + 1, j - i - 1));
+                    i = j + 1;
+                }
+                if (!out.empty()) {
+                    return out;
+                }
+            }
+        }
+        pos += key.size();
+    }
+    return out;
+}
+
 static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
@@ -5664,6 +5698,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
+        // empty when the template has no reasoning_effort guard (most models)
+        { "reasoning_efforts",           parse_reasoning_efforts(tmpl_default) },
         { "chat_template_caps",          meta.chat_template_caps },
         { "bos_token",                   meta.bos_token_str },
         { "eos_token",                   meta.eos_token_str },
