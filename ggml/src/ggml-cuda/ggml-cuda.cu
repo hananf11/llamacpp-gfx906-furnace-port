@@ -5138,6 +5138,72 @@ static int ggml_cuda_try_inkling_mix(ggml_backend_cuda_context & ctx, ggml_cgrap
 }
 
 // Inkling 2 control() gate tails: TANH(a) MUL(t, x) SUB(x, m) -> x - tanh(a)*x ; TANH(a) MUL(t, x) ADD(p, m) -> p + tanh(a)*x
+// scale(sigmoid(x), s): one launch instead of two. Qwen4's graph emits this pair per layer for the
+// hyper-connection scatter weights (w = sigmoid(inject); w = scale(w, 2.0f)); at ~40 layers that is
+// 80 of the ~1220 decode launches per token, each ~4.1 us of pure fixed cost.
+// The graph feeds this pair from a VIEW (nb0 == 4 but strided rows), so the kernel walks the 3-D
+// layout instead of assuming contiguity: Qwen4 emits sigmoid->scale 192 times per decode step.
+static __global__ void sigmoid_scale_f32_kernel(const float * __restrict__ x, float * __restrict__ dst,
+                                               const float s, const int64_t ne0, const int64_t ne1, const int64_t ne2,
+                                               const int64_t x1, const int64_t x2, const int64_t d1, const int64_t d2) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= ne0*ne1*ne2) {
+        return;
+    }
+    const int64_t i0 = i % ne0, i12 = i / ne0, i1 = i12 % ne1, i2 = i12 / ne1;
+    dst[i0 + i1*d1 + i2*d2] = s * (1.0f / (1.0f + expf(-x[i0 + i1*x1 + i2*x2])));
+}
+
+static int ggml_cuda_try_sigmoid_scale(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = getenv("GGML_CUDA_NO_SIGMOID_SCALE") != nullptr;
+    if (off || i + 1 >= cgraph->n_nodes) {
+        return -1;
+    }
+    ggml_tensor * sig = cgraph->nodes[i], * sc = cgraph->nodes[i + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE || sc->src[0] != sig) {
+        return -1;
+    }
+    const float * p = (const float *) sc->op_params;
+    if (p[1] != 0.0f) { // a bias would need a third term; the graph uses a pure scale
+        return -1;
+    }
+    const ggml_tensor * x = sig->src[0];
+    if (x->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, sc) || x->ne[2] == 0 || x->ne[3] != 1 ||
+        (x->flags & GGML_TENSOR_FLAG_OUTPUT) || (sig->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    // the source is usually a VIEW: rows strided, innermost elements contiguous
+    if (x->nb[0] != sizeof(float) || sc->nb[0] != sizeof(float)) {
+        return -1;
+    }
+    if (ggml_node_get_use_count(cgraph, i) != 1) {
+        return -1;
+    }
+    // dst may alias the sigmoid's input, never the sigmoid itself
+    if (sc->data == sig->data) {
+        return -1;
+    }
+    const int64_t ne0 = sc->ne[0], ne1 = sc->ne[1], ne2 = sc->ne[2];
+    const int64_t n = ne0*ne1*ne2;
+    const int64_t nthreads = 256;
+    const int64_t nblocks = std::min<int64_t>((n + nthreads - 1) / nthreads, 65535);
+    {
+        static const bool log = getenv("GGML_CUDA_FUSE_SIGSCALE_LOG") != nullptr;
+        static int n_fired = 0;
+        if (log && n_fired < 8) {
+            n_fired++;
+            fprintf(stderr, "%s: sigmoid+scale fused, n = %lld (x%d)\n", __func__, (long long) n, n_fired);
+        }
+    }
+    sigmoid_scale_f32_kernel<<<(int) nblocks, (int) nthreads, 0, ctx.stream()>>>(
+        (const float *) x->data, (float *) sc->data, p[0], ne0, ne1, ne2,
+        (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (x->nb[2] / sizeof(float)),
+        (int64_t) (sc->nb[1] / sizeof(float)), (int64_t) (sc->nb[2] / sizeof(float)));
+    CUDA_CHECK(cudaGetLastError());
+    return 1;
+}
+
 static int ggml_cuda_try_inkling_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static const bool off = getenv("GGML_CUDA_NO_INKLING_GATE") != nullptr;
     if (off || i + 2 >= cgraph->n_nodes) {
@@ -5489,6 +5555,25 @@ static int ggml_cuda_try_inkling_ctrl_down(ggml_backend_cuda_context & ctx, ggml
 }
 
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // GGML_CUDA_DUMP_GRAPH=1: print the node sequence once, so fusion matchers are written against
+    // the graph the model actually builds instead of against the graph builder's source.
+    {
+        static const bool dump = getenv("GGML_CUDA_DUMP_GRAPH") != nullptr;
+        static bool done = false;
+        if (dump && !done) {
+            done = true;
+            fprintf(stderr, "===== GRAPH DUMP: %d nodes =====\n", cgraph->n_nodes);
+            for (int n = 0; n < cgraph->n_nodes; n++) {
+                const ggml_tensor * t = cgraph->nodes[n];
+                const char * u = t->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(t)) : "";
+                fprintf(stderr, "%4d %-18s %-12s ne=[%lld,%lld,%lld] nb0=%zu uses=%d src=[%s,%s]\n", n,
+                        ggml_op_name(t->op), u, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                        (size_t) t->nb[0], ggml_node_get_use_count(cgraph, n),
+                        t->src[0] ? ggml_op_name(t->src[0]->op) : "-", t->src[1] ? ggml_op_name(t->src[1]->op) : "-");
+            }
+            fprintf(stderr, "===== END GRAPH DUMP =====\n");
+        }
+    }
 
     ggml_tensor * node = cgraph->nodes[i];
 
@@ -5512,6 +5597,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SUB) {
         const int n = ggml_cuda_try_inkling_relmask(*cuda_ctx, cgraph, i);
+        if (n >= 0) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        const int n = ggml_cuda_try_sigmoid_scale(*cuda_ctx, cgraph, i);
         if (n >= 0) {
             return n;
         }
