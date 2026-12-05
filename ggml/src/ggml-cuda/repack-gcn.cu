@@ -3081,7 +3081,7 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? MMQ_RP_OCC_ID : 2) mmq_g
 // sub-block feeds 4 tokens and each token read feeds 4 rows. The next
 // K chunk is prefetched into registers while the current one runs.
 // Nibbles are split to int8 once at LDS staging instead of per dp4a.
-template <int BK>
+template <int BK, int BN>
 static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2, 2))) mmq_gemm_q4k_repacked_id_w1(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
         float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
@@ -3100,7 +3100,7 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
         return;
     }
     const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
-    const uint32_t a_base = (uint32_t) expert_bounds[e] + (blockIdx.y - (uint32_t) tile_off[e]) * 16;
+    const uint32_t a_base = (uint32_t) expert_bounds[e] + (blockIdx.y - (uint32_t) tile_off[e]) * BN;
     const uint32_t a_end  = (uint32_t) expert_bounds[e + 1];
     wbase += e * expert_stride;
 
@@ -3114,17 +3114,17 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
     constexpr int NW = BK; // weight (row, kk) items per lane
     __shared__ uint4  sW [64][2 * BK + 1]; // unpacked nibbles (lo, hi) per kk, padded rows
     __shared__ float2 sWs[64][BK];         // (dsc, deff)
-    __shared__ uint4  sXq[16][2 * BK + 1]; // int8 activations, padded rows
+    __shared__ uint4  sXq[BN][2 * BK + 1]; // int8 activations, padded rows
     __shared__ float2 sXd[16][BK];         // (dx, sx)
 
     // token staging: lane l < 16*BK owns slot (l/BK, l%BK), row resolved once
     // (upper lanes and out-of-range slots alias a valid row: no extra traffic)
-    const int xl = (l / BK) & 15;
+    const int xl = (l / BK) & (BN - 1);
     const int xk = l % BK;
     const uint32_t xa = min(a_base + xl, a_end - 1);
     const block_q8_1 * xrow = xq + (size_t) (uint32_t) ids_src1[xa] * x_stride;
 
-    float acc[4][4] = {};
+    float acc[4][BN / 4] = {};
 
     // Prefetch loads are unconditional (indices clamped) so the compiler
     // keeps them in flight across the compute; out-of-range weight slots
@@ -3163,7 +3163,7 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
                 __half2float(*reinterpret_cast<const __half *>(&m_bits)) * (float)(psm[i] >> 8))
                 : make_float2(0.0f, 0.0f);
         }
-        if (l < 16 * BK) {
+        if (l < BN * BK) {
             sXq[xl][2 * xk]     = make_uint4(px[1], px[2], px[3], px[4]);
             sXq[xl][2 * xk + 1] = make_uint4(px[5], px[6], px[7], px[8]);
             sXd[xl][xk] = __half22float2(*reinterpret_cast<const half2 *>(&px[0]));
@@ -3178,10 +3178,10 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
         gload(sb0 + BK); // clamped on the last step
 #pragma unroll 1
         for (int kk = 0; kk < BK; kk++) {
-            int   xv[4][8];
-            float dx[4], sx[4];
+            int   xv[BN / 4][8];
+            float dx[BN / 4], sx[BN / 4];
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < BN / 4; j++) {
                 const uint4 a = sXq[tg + 4 * j][2 * kk], b = sXq[tg + 4 * j][2 * kk + 1];
                 xv[j][0] = a.x; xv[j][1] = a.y; xv[j][2] = a.z; xv[j][3] = a.w;
                 xv[j][4] = b.x; xv[j][5] = b.y; xv[j][6] = b.z; xv[j][7] = b.w;
@@ -3196,7 +3196,7 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
                 const int w8[8] = { (int) qa.x, (int) qa.y, (int) qa.z, (int) qa.w,
                                     (int) qb.x, (int) qb.y, (int) qb.z, (int) qb.w };
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
+                for (int j = 0; j < BN / 4; j++) {
                     int idot = 0;
 #pragma unroll
                     for (int k = 0; k < 4; k++) {
@@ -3216,7 +3216,7 @@ static __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(
             continue;
         }
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
+        for (int j = 0; j < BN / 4; j++) {
             const uint32_t a = a_base + tg + 4 * j;
             if (a < a_end) {
                 y[(size_t) ids_dst[a] * dst_s1 + row] = acc[i][j];
@@ -5606,8 +5606,12 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     // batch: grouped tile GEMM, thin 16-token tiles (MoE routing spreads
     // tokens across experts; a 64-wide tile would be mostly empty)
     constexpr int TN_ID = 1;
+    // Assignments (tokens) per tile. 16 re-reads an expert's weights once per 16 tokens, so the
+    // common 32-tokens-per-expert case pays for them twice; 32 halves that. Env for the A/B.
+    static const bool bn32 = getenv("GGML_CUDA_RP_ID_BN") && atoi(getenv("GGML_CUDA_RP_ID_BN")) == 32;
+    const int BN_ID = bn32 ? 32 : 16;
     // over-launch upper bound: every expert can add one partial tile
-    const int64_t max_tiles = n_assign / (16 * TN_ID) + ne02;
+    const int64_t max_tiles = n_assign / (BN_ID * TN_ID) + ne02;
     GGML_ASSERT(ne02 <= 4096);
 
     int32_t * p_ids_src1    = nullptr;
@@ -5635,7 +5639,11 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, s1, d, b,
             ne02, n_tokens, n_expert_used, src1->ne[1], si1, sis1, /*write_inverse =*/ false, stream);
         CUDA_CHECK(cudaGetLastError());
-        repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
+        if (bn32) {
+            repack_tile_map<32 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
+        } else {
+            repack_tile_map<16 * TN_ID><<<1, 1024, 0, stream>>>(b, to, te, ne02);
+        }
     };
 
     bool capturing = false;
@@ -5832,11 +5840,18 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                 (uint32_t) ne02, expert_stride, dst_s1);
             break;
         case GGML_TYPE_Q4_K:
-            static_assert(TN_ID == 1, "w1 kernel tiles 16 assignments");
-            mmq_gemm_q4k_repacked_id_w1<2><<<dim3((ne01 + 63) / 64, max_tiles, 1), 64, 0, stream>>>(
+            static_assert(TN_ID == 1, "w1 kernel tiles BN assignments");
+            if (bn32) {
+            mmq_gemm_q4k_repacked_id_w1<2, 32><<<dim3((ne01 + 63) / 64, max_tiles, 1), 64, 0, stream>>>(
                 w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
                 p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
                 (uint32_t) ne02, expert_stride, dst_s1);
+            } else {
+            mmq_gemm_q4k_repacked_id_w1<2, 16><<<dim3((ne01 + 63) / 64, max_tiles, 1), 64, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
+                p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
+                (uint32_t) ne02, expert_stride, dst_s1);
+            }
             break;
         case GGML_TYPE_Q5_K:
             mmq_gemm_q5k_repacked<true, TN_ID><<<grid, 256, 0, stream>>>(
