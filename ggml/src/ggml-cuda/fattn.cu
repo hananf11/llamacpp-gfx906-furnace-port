@@ -895,7 +895,7 @@ static __global__ void fattn_gather_rows(
 
 static bool ggml_cuda_flash_attn_ext_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// Up to FATTN_DEC_MAX_Q queries (one per mask row), f16 K/V, for the sparse-attention ops (n_kv_max hint): a block scores FATTN_DEC_C keys
+// Up to FATTN_DEC_MAX_Q queries (one per mask row), f16 K/V (q8_0/q4_0 too on the sparse branch), for the sparse-attention ops (n_kv_max hint): a block scores FATTN_DEC_C keys
 // against every query head of one KV head (lanes = keys, waves = slices of the heads), turns the scores
 // into chunk-local softmax weights and accumulates the V rows (threads = dims). fattn_dec_combine then
 // merges the chunks. Keys are read through idx (the finite mask columns) or are the cells themselves.
@@ -904,7 +904,57 @@ static constexpr int FATTN_DEC_MAX_C = 128; // chunks the combine kernel takes
 static constexpr int FATTN_DEC_MAX_Q = 16;  // query rows per launch (verify batches, decoding sequences)
 static constexpr int FATTN_DEC_PF_ROWS = 64; // prompt rows per launch on the sparse prompt path (bounds the partials)
 
-template <int D, int G>
+// quantized caches (sparse branch only): K and V rows are q8_0/q4_0 blocks and are dequantized in registers
+// as they are read, so only the selected cells are touched; nothing is converted to f16 in memory.
+// 8 consecutive values of a row starting at dim0 (dim0 % 8 == 0), scaled to float
+template <ggml_type type>
+static __device__ __forceinline__ void fattn_dec_deq8(const char * __restrict__ row, const int dim0, float * __restrict__ k) {
+    static_assert(type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0, "unsupported type");
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * b = (const block_q8_0 *) row + dim0/QK8_0;
+        const float d  = __half2float(b->d);
+        const int   o  = (dim0 % QK8_0)/4;           // int index of the first of the 8 quants
+        const int   q0 = get_int_b2(b->qs, o + 0);
+        const int   q1 = get_int_b2(b->qs, o + 1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            k[i + 0] = d * (float) (int8_t) ((q0 >> (8*i)) & 0xFF);
+            k[i + 4] = d * (float) (int8_t) ((q1 >> (8*i)) & 0xFF);
+        }
+    } else {
+        const block_q4_0 * b = (const block_q4_0 *) row + dim0/QK4_0;
+        const float d  = __half2float(b->d);
+        const int   j  = dim0 % QK4_0;               // values j..j+7: low nibbles of qs[j..] for j < 16, else high nibbles of qs[j-16..]
+        const int   sh = j < QK4_0/2 ? 0 : 4;
+        const int   o  = (j % (QK4_0/2))/4;
+        const int   q0 = get_int_b2(b->qs, o + 0) >> sh;
+        const int   q1 = get_int_b2(b->qs, o + 1) >> sh;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            k[i + 0] = d * (float) (((q0 >> (8*i)) & 0x0F) - 8);
+            k[i + 4] = d * (float) (((q1 >> (8*i)) & 0x0F) - 8);
+        }
+    }
+}
+
+// value at dim d of a row
+template <ggml_type type>
+static __device__ __forceinline__ float fattn_dec_deq1(const char * __restrict__ row, const int d) {
+    if constexpr (type == GGML_TYPE_F16) {
+        return __half2float(((const half *) row)[d]);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * b = (const block_q8_0 *) row + d/QK8_0;
+        return __half2float(b->d) * (float) b->qs[d % QK8_0];
+    } else {
+        static_assert(type == GGML_TYPE_Q4_0, "unsupported type");
+        const block_q4_0 * b = (const block_q4_0 *) row + d/QK4_0;
+        const int j = d % QK4_0;
+        const int q = j < QK4_0/2 ? (b->qs[j] & 0x0F) : (b->qs[j - QK4_0/2] >> 4);
+        return __half2float(b->d) * (float) (q - 8);
+    }
+}
+
+template <int D, int G, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
 static __global__ void __launch_bounds__(256) fattn_dec_chunk(
         const float * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V, const half * __restrict__ mask,
         const int32_t * __restrict__ idx, const int n_keys, const float scale,
@@ -955,6 +1005,7 @@ static __global__ void __launch_bounds__(256) fattn_dec_chunk(
         for (int h = 0; h < G; ++h) {
             s[h] = 0.0f;
         }
+        if constexpr (type_K == GGML_TYPE_F16) {
         const int4 * kr = (const int4 *) (K + (int64_t) max(cell, 0)*nb11 + g*nb12) + wave*(DW/8);
         int4 raw[DW/8];
 #pragma unroll
@@ -974,6 +1025,21 @@ static __global__ void __launch_bounds__(256) fattn_dec_chunk(
                 const float4 qb = qs[h][wave*(DW/4) + 2*c + 1];
                 s[h] += qa.x*k0 + qa.y*k1 + qa.z*k2f + qa.w*k3 + qb.x*k4 + qb.y*k5 + qb.z*k6 + qb.w*k7;
             }
+        }
+        } else {
+        // same slice of dims (wave*DW .. +DW) as above, dequantized 8 at a time
+        const char * kr = K + (int64_t) max(cell, 0)*nb11 + g*nb12;
+#pragma unroll
+        for (int c = 0; c < DW/8; ++c) {
+            float k[8];
+            fattn_dec_deq8<type_K>(kr, wave*DW + 8*c, k);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                const float4 qa = qs[h][wave*(DW/4) + 2*c + 0];
+                const float4 qb = qs[h][wave*(DW/4) + 2*c + 1];
+                s[h] += qa.x*k[0] + qa.y*k[1] + qa.z*k[2] + qa.w*k[3] + qb.x*k[4] + qb.y*k[5] + qb.z*k[6] + qb.w*k[7];
+            }
+        }
         }
 #pragma unroll
         for (int h = 0; h < G; ++h) {
@@ -1009,7 +1075,7 @@ static __global__ void __launch_bounds__(256) fattn_dec_chunk(
 #pragma unroll
             for (int jj = 0; jj < 16; ++jj) {
                 const int cell = max(cells[j0 + jj], 0);
-                v[jj] = __half2float(((const half *) (V + (int64_t) cell*nb21 + g*nb22))[d]);
+                v[jj] = fattn_dec_deq1<type_V>(V + (int64_t) cell*nb21 + g*nb22, d);
             }
 #pragma unroll
             for (int h = 0; h < G; ++h) {
@@ -1081,6 +1147,8 @@ static __global__ void __launch_bounds__(256) fattn_dec_combine(
 
 static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     static const bool disabled = getenv("GGML_CUDA_NO_FA_DEC") != nullptr || getenv("GGML_CUDA_NO_FA_GATHER") != nullptr;
+    // q8_0/q4_0 K/V on the sparse branch (dequantized in the kernel); GGML_CUDA_NO_FA_DEC_QUANT=1 refuses them again
+    static const bool quant_disabled = getenv("GGML_CUDA_NO_FA_DEC_QUANT") != nullptr;
 
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -1114,19 +1182,35 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
     if (prompt && (pf_disabled || K->ne[1] < (int64_t) pf_min*GGML_PAD((int64_t) n_kv_max, FATTN_KQ_STRIDE))) {
         return false;
     }
+    const int64_t n_sel  = GGML_PAD((int64_t) n_kv_max, FATTN_KQ_STRIDE);
+    const bool    sparse = K->ne[1] >= 2*n_sel;
+
+    // quantized K/V only on the sparse branch, where n_sel cells are read per query instead of the whole cache;
+    // below that the existing kernels (vec/tile, gcn q4/q8 decode) keep them
+    auto type_ok = [&](const ggml_tensor * t) {
+        if (t->type == GGML_TYPE_F16) {
+            return t->nb[0] == sizeof(half);
+        }
+        if (quant_disabled || !sparse || (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0)) {
+            return false;
+        }
+        // whole blocks per row, 2-byte aligned blocks (the quants are read as 16-bit pairs)
+        return t->nb[0] == ggml_type_size(t->type) && t->ne[0] % ggml_blck_size(t->type) == 0 &&
+            t->nb[1] % 2 == 0 && t->nb[2] % 2 == 0 && ((uintptr_t) t->data) % 2 == 0;
+    };
+    const bool k_f16 = K->type == GGML_TYPE_F16;
+
     if (n_q < 1 || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
             mask->ne[1] < n_q || Q->nb[1] % 16 != 0 ||
-            Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 ||
+            Q->type != GGML_TYPE_F32 || !type_ok(K) || !type_ok(V) || mask->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             max_bias != 0.0f || logit_softcap != 0.0f || K->ne[2] != V->ne[2] || V->ne[0] != D || Q->ne[0] != D ||
             (D != 128 && D != 256) || G*K->ne[2] != Q->ne[2] || (G != 8 && G != 12 && G != 16) ||
-            Q->nb[0] != sizeof(float) || Q->nb[2] % 16 != 0 || ((uintptr_t) Q->data) % 16 != 0 || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || mask->nb[0] != sizeof(half) ||
-            K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0 || mask->ne[0] < K->ne[1]) {
+            Q->nb[0] != sizeof(float) || Q->nb[2] % 16 != 0 || ((uintptr_t) Q->data) % 16 != 0 || mask->nb[0] != sizeof(half) ||
+            (k_f16 && (K->nb[1] % 16 != 0 || K->nb[2] % 16 != 0)) || mask->ne[0] < K->ne[1]) {
         return false;
     }
 
-    const int64_t n_sel  = GGML_PAD((int64_t) n_kv_max, FATTN_KQ_STRIDE);
-    const bool    sparse = K->ne[1] >= 2*n_sel;
     const int64_t n_keys = sparse ? n_sel : K->ne[1];
     const int     n_ch   = (int) ((n_keys + FATTN_DEC_C - 1)/FATTN_DEC_C);
     if (n_ch > FATTN_DEC_MAX_C) {
@@ -1150,9 +1234,11 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_pool_alloc<float>  part_o (pool, (size_t) n_rows*n_ch*n_kvh*G*D);
     ggml_cuda_pool_alloc<float2> part_ml(pool, (size_t) n_rows*n_ch*n_kvh*G);
 
-    auto launch = [&](auto d_c, auto g_c) {
+    auto launch = [&](auto d_c, auto g_c, auto tk_c, auto tv_c) {
         constexpr int DT = decltype(d_c)::value;
         constexpr int GT = decltype(g_c)::value;
+        constexpr ggml_type TK = decltype(tk_c)::value;
+        constexpr ggml_type TV = decltype(tv_c)::value;
         for (int r0 = 0; r0 < n_q; r0 += n_rows) {
             const int nr = std::min(n_rows, n_q - r0);
             const half * mask_r = (const half *) mask->data + (int64_t) r0*mask_row;
@@ -1161,7 +1247,7 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
                 fattn_gather_count<<<dim3(n_cnt, nr, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, mask_row);
                 fattn_gather_compact<<<dim3(n_cnt, nr, 1), 256, 0, stream>>>(mask_r, (int) K->ne[1], counts, idx.get(), (int) n_sel, mask_row);
             }
-            fattn_dec_chunk<DT, GT><<<dim3(n_ch, n_kvh, nr), 256, 0, stream>>>(
+            fattn_dec_chunk<DT, GT, TK, TV><<<dim3(n_ch, n_kvh, nr), 256, 0, stream>>>(
                 (const float *) Q->data + (int64_t) r0*q_row, (const char *) K->data, (const char *) V->data, mask_r,
                 sparse ? idx.get() : nullptr, (int) n_keys, scale,
                 Q->nb[2]/sizeof(float), K->nb[1], K->nb[2], V->nb[1], V->nb[2], part_o.get(), part_ml.get(),
@@ -1170,11 +1256,28 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
                 (float *) dst->data + (int64_t) r0*n_kvh*GT*DT, n_ch, GT);
         }
     };
+    using t_f16 = std::integral_constant<ggml_type, GGML_TYPE_F16>;
+    using t_q8  = std::integral_constant<ggml_type, GGML_TYPE_Q8_0>;
+    using t_q4  = std::integral_constant<ggml_type, GGML_TYPE_Q4_0>;
+    auto launch_v = [&](auto d_c, auto g_c, auto tk_c) {
+        switch (V->type) {
+            case GGML_TYPE_Q8_0: launch(d_c, g_c, tk_c, t_q8{});  break;
+            case GGML_TYPE_Q4_0: launch(d_c, g_c, tk_c, t_q4{});  break;
+            default:             launch(d_c, g_c, tk_c, t_f16{}); break;
+        }
+    };
+    auto launch_k = [&](auto d_c, auto g_c) {
+        switch (K->type) {
+            case GGML_TYPE_Q8_0: launch_v(d_c, g_c, t_q8{});  break;
+            case GGML_TYPE_Q4_0: launch_v(d_c, g_c, t_q4{});  break;
+            default:             launch_v(d_c, g_c, t_f16{}); break;
+        }
+    };
     auto launch_g = [&](auto d_c) {
         switch (G) {
-            case  8: launch(d_c, std::integral_constant<int,  8>{}); break;
-            case 12: launch(d_c, std::integral_constant<int, 12>{}); break;
-            default: launch(d_c, std::integral_constant<int, 16>{}); break;
+            case  8: launch_k(d_c, std::integral_constant<int,  8>{}); break;
+            case 12: launch_k(d_c, std::integral_constant<int, 12>{}); break;
+            default: launch_k(d_c, std::integral_constant<int, 16>{}); break;
         }
     };
     if (D == 128) {
@@ -1190,7 +1293,9 @@ static bool ggml_cuda_flash_attn_ext_decode(ggml_backend_cuda_context & ctx, ggm
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
 #if defined(GGML_USE_HIP)
-    if (!ggml_flash_attn_ext_has_indexed_bias(dst) && (ggml_cuda_gcn_fa_dec_q4(ctx, dst) || ggml_cuda_gcn_fa_dec_q8(ctx, dst) || ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst))) {
+    // the sparse decode path goes first: with a q8_0/q4_0 cache it reads only the n_kv_max selected cells,
+    // while the gcn q4/q8 decode kernels scan the whole cache (for f16 K/V the order makes no difference)
+    if (!ggml_flash_attn_ext_has_indexed_bias(dst) && (ggml_cuda_flash_attn_ext_decode(ctx, dst) || ggml_cuda_gcn_fa_dec_q4(ctx, dst) || ggml_cuda_gcn_fa_dec_q8(ctx, dst) || ggml_cuda_flash_attn_ext_gather(ctx, dst))) {
         return;
     }
 #endif // defined(GGML_USE_HIP)
