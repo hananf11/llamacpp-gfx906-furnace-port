@@ -480,12 +480,14 @@ __global__ void topk_moe_rank_cuda(const float * logits, float * weights, int32_
     }
     __syncthreads();
 
-    // softmax over the k winners (== full softmax renormalised over the top k), one wave
+    // softmax over the k winners (== full softmax renormalised over the top k), one wave.
+    // 64 threads take part, so reduce over all 64: the default WARP_SIZE (32) would leave the second
+    // half of the wave reduced against itself. Harmless while n_expert_used <= 32, wrong above it.
     if (t < 64) {
         const float x = t < n_expert_used ? chosen[t] : -INFINITY;
-        const float m = warp_reduce_max(x);
+        const float m = warp_reduce_max<64>(x);
         const float e = t < n_expert_used ? (x == m ? 1.0f : expf(x - m)) : 0.0f; // all -inf rows stay finite
-        const float s = warp_reduce_sum(e);
+        const float s = warp_reduce_sum<64>(e);
         if (t < n_expert_used) {
             weights[t] = e / s * scale_val;
         }
