@@ -244,11 +244,13 @@ class common_chat_schema_builder {
     }
 
     common_chat_schema_ptr build_node_impl(const common_json & schema, const std::string & path) {
+        // A boolean subschema is valid JSON Schema: true is {}, false matches nothing. Upstream rejects false
+        // because the grammar cannot express "matches nothing", and a client whose tool uses it then gets a 500
+        // for every request -- one unconvertible tool aborts the whole call, including tools that are fine.
+        // Treat both as unconstrained: the constraint is lost, but the tool call still happens and the tool
+        // itself validates its arguments. Divergence from upstream, deliberate.
         if (schema.is_boolean()) {
-            if (schema.get<bool>()) {
-                return std::make_unique<common_chat_schema_any>(); // true matches any value, like {}
-            }
-            fail(path, "false schema is not supported"); // false matches nothing, the grammar cannot express it
+            return std::make_unique<common_chat_schema_any>();
         }
         if (!schema.is_object()) {
             fail(path, "schema must be an object");

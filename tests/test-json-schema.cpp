@@ -454,8 +454,10 @@ static void test_errors(testing & t) {
         assert_error(t, R"([])", "#: schema must be an object");
     });
 
-    t.test("false schema", [](testing & t) {
-        assert_error(t, R"({"properties": {"a": false}})", "#/properties/a: false schema is not supported");
+    // false is accepted as unconstrained here, not rejected: see common/json-schema.cpp
+    t.test("false schema is any", [](testing & t) {
+        auto doc_prop = parse(R"({"properties": {"a": false}})");
+        as<common_chat_schema_any>(t, root<common_chat_schema_object>(t, doc_prop).properties[0].schema.get(), "a");
     });
 
     t.test("type", [](testing & t) {
