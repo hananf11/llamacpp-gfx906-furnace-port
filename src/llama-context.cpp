@@ -800,8 +800,10 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    // a draft context becomes a child of its parent when its first scheduler is created
-    llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
+    // a draft context becomes a child of its parent on its first scheduler and on every later growth of its
+    // graph: the buffers are sized for the largest graph of the whole family, so the parent must be re-synced
+    // before the new graphs are measured in them (this tree can replace a scheduler on a pipeline fallback)
+    llama_context * parent = ctx_parent ? sched_shared_parent() : nullptr;
 
     // the children allocate their graphs in the compute buffers of this scheduler, and a child in the ones of its parent:
     // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
@@ -819,9 +821,14 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
+        const bool first = !sched_child;
         sched_child = true;
 
-        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        if (first) {
+            LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        } else {
+            LLAMA_LOG_DEBUG("%s: the scheduler was replaced; it still shares the compute buffers of the parent\n", __func__);
+        }
 
         // the first reservation can grow the shared compute buffers
         sched_sync_family();
