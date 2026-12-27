@@ -111,12 +111,14 @@ bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t) {
         case GGML_TYPE_IQ3_S: {
             // the IQ family relabels onto the Q4_0 planes (IQ4_NL exactly; IQ4_XS / IQ3_S with the
             // sub-block scale folded to fp16, and IQ3_S at 4.5 instead of 3.44 bpw on device);
-            // 2D weights only. GGML_CUDA_REPACK_IQ=0 opts out.
+            // 2D weights and 3D expert stacks (MUL_MAT_ID, e.g. Inkling's ffn_*_exps).
+            // GGML_CUDA_REPACK_IQ=0 opts out.
             static const bool iq = [] {
                 const char * e = getenv("GGML_CUDA_REPACK_IQ");
                 return e == nullptr || e[0] != '0';
             }();
-            return iq && ggml_n_dims(t) == 2 && t->ne[0] % (t->type == GGML_TYPE_IQ4_NL ? 32 : 256) == 0;
+            const int64_t mod = t->type == GGML_TYPE_IQ4_NL ? 32 : 256;
+            return iq && (ggml_n_dims(t) == 2 || (ggml_n_dims(t) == 3 && t->ne[2] > 1)) && t->ne[0] % mod == 0;
         }
         default:             return false;
     }
@@ -948,6 +950,69 @@ static __device__ __forceinline__ void repack_nib_decode(const uint32_t q, int &
 // (xqsum = sum dp4a(1, xq)), one hoisted per sub-block; dw*dx*(idot - 8*xqsum) is then the exact
 // integer dot the sub8 form computes, so this, the nc kernel and the MMQ tile agree exactly. The
 // codebook modes decode the nibbles (two perm lookups per word) and dot directly.
+// MUL_MAT_ID slot variant of the nibble matvec: grid.y = assignment slot, the
+// block reads slot a's expert row range and activation column, writes dst column a.
+// Same plane layout and codebook decode as the dense kernel above.
+template <int MODE>
+static __global__ void __launch_bounds__(256) mul_mat_vec_nib_repacked_id(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const int32_t * __restrict__ ids_src1, const size_t expert_stride,
+        const uint32_t xs_id, const uint32_t dst_s1) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    constexpr int ROWS = 2;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const uint32_t a = blockIdx.y;
+    const uint8_t * we = wbase + (size_t) ids_src1[a] * expert_stride;
+    const block_q8_1 * xa = xq + (size_t) a * xs_id;
+    float * ya = y + (size_t) a * dst_s1;
+    const int row0 = blockIdx.x * (ROWS * 4) + wave * ROWS;
+    const uint32_t n_sub = ne0 >> 5;
+    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint4    * nib = reinterpret_cast<const uint4 *>(we);
+    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(we + (size_t) ne1 * nsp * 16);
+
+    float acc[ROWS] = {0.0f, 0.0f};
+    for (uint32_t sb = lane; sb < n_sub; sb += 64) {
+        const block_q8_1 * xb = xa + sb;
+        const float dx = __low2float(xb->ds);
+        const int * xq32 = reinterpret_cast<const int *>(xb->qs);
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            const int row = row0 + r;
+            if (row >= (int) ne1) {
+                continue;
+            }
+            const size_t   idx = (size_t) row * nsp + sb;
+            const uint4    q   = nib[idx];
+            const uint16_t db  = dp[idx];
+            const float    dw  = __half2float(*reinterpret_cast<const __half *>(&db));
+            const uint32_t qa[4] = { q.x, q.y, q.z, q.w };
+            int idot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int lo, hi;
+                repack_nib_decode<MODE>(qa[j], lo, hi);
+                idot = ggml_cuda_dp4a(lo, xq32[j],     idot);
+                idot = ggml_cuda_dp4a(hi, xq32[j + 4], idot);
+            }
+            acc[r] += dw * dx * (float) idot;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        const float av = warp_reduce_sum<64>(acc[r]);
+        if (lane == 0 && (row0 + r) < (int) ne1) {
+            ya[row0 + r] = av;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, ids_src1, expert_stride, xs_id, dst_s1);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(GCN)
+}
+
 template <int MODE>
 static __global__ void __launch_bounds__(256) mul_mat_vec_nib_repacked(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
@@ -4230,6 +4295,122 @@ static __global__ void __launch_bounds__(256, HAS_IDS ? 2 : 3) mmq_gemm_q8_0_rep
 #endif // defined(GGML_USE_HIP) && defined(GCN)
 }
 
+// MUL_MAT_ID variant of the nib tile GEMM: the q4k-style assignment tiling
+// (tile_expert/expert_bounds) with the nibble codebook decode at LDS staging.
+// Inkling's ffn_*_exps stacks land here once the repack path accepts 3D IQ stacks.
+template <int MODE, int TN_>
+static __global__ void __launch_bounds__(256, MMQ_RP_OCC_ID) mmq_gemm_nib_repacked_id(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const uint32_t x_stride,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_off,
+        const int32_t * __restrict__ tile_expert,
+        const uint32_t n_expert, const size_t expert_stride, const uint32_t dst_s1) {
+#if defined(GGML_USE_HIP) && defined(GCN)
+    const int t  = threadIdx.x;
+    const int tx = t & 15;
+    const int ty = t >> 4;
+    const uint32_t row0 = blockIdx.x * MMQ_RP_BM;
+    uint32_t a_base = 0, a_end = 0;
+    if (blockIdx.y >= (uint32_t) tile_off[n_expert]) {
+        return;
+    }
+    const uint32_t e = (uint32_t) tile_expert[blockIdx.y];
+    const uint32_t local_tile = blockIdx.y - (uint32_t) tile_off[e];
+    a_base = (uint32_t) expert_bounds[e] + local_tile * (16 * TN_);
+    a_end  = (uint32_t) expert_bounds[e + 1];
+    const uint8_t * we = wbase + (size_t) e * expert_stride;
+
+    const uint32_t n_sub = ne0 >> 5;
+    const uint32_t nsp   = ((n_sub & (n_sub - 1u)) == 0u) ? (n_sub + 1u) : n_sub;
+    const uint4    * nib = reinterpret_cast<const uint4 *>(we);
+    const uint16_t * dp  = reinterpret_cast<const uint16_t *>(we + (size_t) ne1 * nsp * 16);
+
+    __shared__ __align__(16) int sW8[MMQ_RP_BM][MMQ_RP_BK * 8 + 4];
+    __shared__ float      sWs[MMQ_RP_BM][MMQ_RP_BK];
+    __shared__ mmq_x8 sX [(16 * TN_)][MMQ_RP_BK + 1];
+
+    float acc[MMQ_RP_TM][TN_] = {};
+    const int lr = t >> 2;
+    const int lk = t & 3;
+    const bool xstage = lr < (16 * TN_);
+    // each thread stages one assignment row's activation pointer
+    const uint32_t a = a_base + lr;
+    const bool xval = xstage && a < a_end;
+    const uint32_t xoff = (xval ? (uint32_t) ids_src1[a] : 0u) * x_stride;
+
+    for (uint32_t sb0 = 0; sb0 < n_sub; sb0 += MMQ_RP_BK) {
+        const uint32_t sb   = sb0 + lk;
+        const uint32_t wrow = row0 + lr;
+        if (wrow < ne1 && sb < n_sub) {
+            const size_t   idx = (size_t) wrow * nsp + sb;
+            const uint4    q   = nib[idx];
+            const uint32_t qa[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                repack_nib_decode<MODE>(qa[j], sW8[lr][lk * 8 + j], sW8[lr][lk * 8 + 4 + j]);
+            }
+            const uint16_t db = dp[idx];
+            sWs[lr][lk] = __half2float(*reinterpret_cast<const __half *>(&db));
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                sW8[lr][lk * 8 + j] = 0;
+            }
+            sWs[lr][lk] = 0.0f;
+        }
+        if (xstage) {
+            if (xval && sb < n_sub) {
+                mmq_x8_stage(sX[lr][lk], xq[xoff + sb]);
+            } else {
+                sX[lr][lk].d = 0.0f; sX[lr][lk].s = 0.0f;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < MMQ_RP_BK; kk++) {
+#pragma unroll
+            for (int n = 0; n < TN_; n++) {
+                const mmq_x8 * xb = &sX[tx + n * 16][kk];
+                const int * xq32 = reinterpret_cast<const int *>(xb->qs);
+                const float dx = xb->d;
+#pragma unroll
+                for (int r = 0; r < MMQ_RP_TM; r++) {
+                    const int * w8 = &sW8[ty + r * 16][kk * 8];
+                    int idot = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        idot = ggml_cuda_dp4a(w8[j], xq32[j], idot);
+                    }
+                    acc[r][n] += sWs[ty + r * 16][kk] * dx * (float) idot;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < MMQ_RP_TM; r++) {
+        const uint32_t row = row0 + ty + r * 16;
+        if (row >= ne1) {
+            continue;
+        }
+#pragma unroll
+        for (int n = 0; n < TN_; n++) {
+            const uint32_t as = a_base + tx + n * 16;
+            if (as < a_end) {
+                y[(size_t) ids_dst[as] * dst_s1 + row] = acc[r][n];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, x_stride, ids_src1, ids_dst, expert_bounds, tile_off, tile_expert, n_expert, expert_stride, dst_s1);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(GCN)
+}
+
 // ---------------------------------------------------------------------
 // MUL_MAT dispatch
 // ---------------------------------------------------------------------
@@ -5817,6 +5998,22 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                         (uint32_t) ne02, expert_stride, xs_eff, dst_s1);
                 }
             } break;
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_S: {
+                const ggml_type eff = src0->type == GGML_TYPE_IQ4_XS ? GGML_TYPE_IQ4_XS
+                    : src0->type == GGML_TYPE_IQ3_S ? GGML_TYPE_IQ3_S
+                    : src0->type == GGML_TYPE_IQ4_NL ? GGML_TYPE_IQ4_NL : GGML_TYPE_Q4_0;
+                const int MODE = eff == GGML_TYPE_Q4_0 ? REPACK_NIB_Q4_0
+                    : eff == GGML_TYPE_IQ3_S ? REPACK_NIB_IQ3S : REPACK_NIB_IQ4NL;
+                // IQ4_XS reuses the IQ4_NL planes: repack_iq4_xs_host folds the sub-block
+                // scale and stores the same 32-weight nibble blocks (see the 2D dense path).
+                const dim3 grid((ne01 + 7) / 8, n_assign, 1);
+                mul_mat_vec_nib_repacked_id<MODE><<<grid, 256, 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                    ids_d, expert_stride, xs_eff, dst_s1);
+            } break;
             default: GGML_ABORT("unsupported repack type");
         }
         return;
@@ -5862,6 +6059,17 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                 p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
                 (uint32_t) ne02, expert_stride, dst_s1);
             break;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_S: {
+            const int MODE = src0->type == GGML_TYPE_Q4_0 ? REPACK_NIB_Q4_0
+                : src0->type == GGML_TYPE_IQ3_S ? REPACK_NIB_IQ3S : REPACK_NIB_IQ4NL;
+            mmq_gemm_nib_repacked_id<MODE, TN_ID><<<grid, 256, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
+                p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
+                (uint32_t) ne02, expert_stride, dst_s1);
+        } break;
         default: GGML_ABORT("unsupported repack type");
     }
 }
