@@ -6002,17 +6002,22 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ3_S: {
-                const ggml_type eff = src0->type == GGML_TYPE_IQ4_XS ? GGML_TYPE_IQ4_XS
-                    : src0->type == GGML_TYPE_IQ3_S ? GGML_TYPE_IQ3_S
-                    : src0->type == GGML_TYPE_IQ4_NL ? GGML_TYPE_IQ4_NL : GGML_TYPE_Q4_0;
-                const int MODE = eff == GGML_TYPE_Q4_0 ? REPACK_NIB_Q4_0
-                    : eff == GGML_TYPE_IQ3_S ? REPACK_NIB_IQ3S : REPACK_NIB_IQ4NL;
                 // IQ4_XS reuses the IQ4_NL planes: repack_iq4_xs_host folds the sub-block
                 // scale and stores the same 32-weight nibble blocks (see the 2D dense path).
                 const dim3 grid((ne01 + 7) / 8, n_assign, 1);
-                mul_mat_vec_nib_repacked_id<MODE><<<grid, 256, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    ids_d, expert_stride, xs_eff, dst_s1);
+                if (src0->type == GGML_TYPE_Q4_0) {
+                    mul_mat_vec_nib_repacked_id<REPACK_NIB_Q4_0><<<grid, 256, 0, stream>>>(
+                        w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                        ids_d, expert_stride, xs_eff, dst_s1);
+                } else if (src0->type == GGML_TYPE_IQ3_S) {
+                    mul_mat_vec_nib_repacked_id<REPACK_NIB_IQ3S><<<grid, 256, 0, stream>>>(
+                        w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                        ids_d, expert_stride, xs_eff, dst_s1);
+                } else {
+                    mul_mat_vec_nib_repacked_id<REPACK_NIB_IQ4NL><<<grid, 256, 0, stream>>>(
+                        w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                        ids_d, expert_stride, xs_eff, dst_s1);
+                }
             } break;
             default: GGML_ABORT("unsupported repack type");
         }
@@ -6063,12 +6068,22 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ3_S: {
-            const int MODE = src0->type == GGML_TYPE_Q4_0 ? REPACK_NIB_Q4_0
-                : src0->type == GGML_TYPE_IQ3_S ? REPACK_NIB_IQ3S : REPACK_NIB_IQ4NL;
-            mmq_gemm_nib_repacked_id<MODE, TN_ID><<<grid, 256, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
-                p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
-                (uint32_t) ne02, expert_stride, dst_s1);
+            if (src0->type == GGML_TYPE_Q4_0) {
+                mmq_gemm_nib_repacked_id<REPACK_NIB_Q4_0, TN_ID><<<grid, 256, 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
+                    p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
+                    (uint32_t) ne02, expert_stride, dst_s1);
+            } else if (src0->type == GGML_TYPE_IQ3_S) {
+                mmq_gemm_nib_repacked_id<REPACK_NIB_IQ3S, TN_ID><<<grid, 256, 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
+                    p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
+                    (uint32_t) ne02, expert_stride, dst_s1);
+            } else {
+                mmq_gemm_nib_repacked_id<REPACK_NIB_IQ4NL, TN_ID><<<grid, 256, 0, stream>>>(
+                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride,
+                    p_ids_src1, p_ids_dst, p_bounds, p_tile_off, p_tile_expert,
+                    (uint32_t) ne02, expert_stride, dst_s1);
+            }
         } break;
         default: GGML_ABORT("unsupported repack type");
     }
