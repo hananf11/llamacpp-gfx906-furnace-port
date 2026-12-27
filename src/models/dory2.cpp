@@ -185,6 +185,24 @@ void llama_model_dory2::post_load_tensors() {
         return;
     }
 
+    // The CPU repack buffer type cannot be read back (get_tensor is null) and its data is not in GGUF layout,
+    // so if any conditioning weight lives there, keep the per-token graph path instead of crashing.
+    {
+        std::vector<const ggml_tensor *> need = { cond_up.weight, cond_down.weight, entry_gamma.weight, entry_beta.weight,
+                                                  exit_gate.weight, input_mix.weight };
+        for (size_t il = 0; il < cond.size(); ++il) {
+            for (const linear * lin : { &cond[il].gamma, &cond[il].beta, &cond[il].gate, &cond[il].adapter_gate }) {
+                need.push_back(lin->weight);
+            }
+        }
+        for (const ggml_tensor * t : need) {
+            if (t && t->buffer && std::strstr(ggml_backend_buffer_name(t->buffer), "REPACK")) {
+                LLAMA_LOG_WARN("%s: conditioning weights are in a CPU repack buffer, not precomputing (use --no-repack to enable)\n", __func__);
+                return;
+            }
+        }
+    }
+
     auto read_f32 = [](const ggml_tensor * t) -> std::vector<float> {
         GGML_ASSERT(t != nullptr && t->buffer != nullptr);
         const size_t n = ggml_nelements(t);
