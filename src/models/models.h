@@ -130,6 +130,70 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
+struct llama_model_dory2 : public llama_model_base {
+    llama_model_dory2(const llama_model_params & params) : llama_model_base(params) {}
+    ~llama_model_dory2() override;
+
+    struct linear {
+        ggml_tensor * weight = nullptr;
+        ggml_tensor * bias = nullptr;
+    };
+
+    struct conditioning {
+        linear gamma, beta, gate, adapter_gate;
+        ggml_tensor * adapter_up = nullptr;
+        ggml_tensor * adapter_down = nullptr;
+    };
+
+    // static loop-conditioning results (depend only on the loop index), computed once at load
+    struct pre_conditioning {
+        ggml_tensor * scale = nullptr;        // 1 + gamma(c_k)
+        ggml_tensor * beta = nullptr;         // beta(c_k)
+        ggml_tensor * gate = nullptr;         // 1 + gate(c_k)
+        ggml_tensor * adapter_gate = nullptr; // adapter_gate(c_k)
+    };
+    struct pre_loop_cond {
+        ggml_tensor * entry_scale = nullptr;  // 1 + entry_gamma(c_k)
+        ggml_tensor * entry_beta = nullptr;   // entry_beta(c_k)
+        ggml_tensor * input_mix = nullptr;    // input_mix(c_k)
+        ggml_tensor * exit_gate = nullptr;    // (k==0 ? 1 : 0) + exit_gate(c_k)
+    };
+
+    uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
+    uint32_t n_cond = 0, max_loops = 0, adapter_rank = 0;
+    bool input_mixing = false;
+    std::string pattern;
+    std::vector<uint32_t> physical;
+    std::vector<uint32_t> cache_layer;
+    std::vector<conditioning> cond;
+    std::vector<pre_conditioning> pre_cond;
+    std::vector<pre_loop_cond> pre_loop;
+    std::vector<ggml_context *> pre_ctxs;
+    std::vector<ggml_backend_buffer_t> pre_bufs;
+    linear cond_up, cond_down, entry_gamma, entry_beta, exit_gate, input_mix, state_update;
+    ggml_tensor * entry_norm = nullptr;
+    ggml_tensor * state_alpha = nullptr;
+
+    uint32_t graph_nodes_per_tensor() const override { return 64; }
+    uint32_t n_layer_physical() const override { return pattern.size(); }
+    int layer_to_physical(int il) const override { return physical.at(il); }
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_load_tensors() override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    struct graph : public llm_build_delta_net_base {
+        const llama_model_dory2 & model;
+
+        graph(const llama_model_dory2 & model, const llm_graph_params & params);
+        ggml_tensor * build_linear(const linear & layer, ggml_tensor * cur);
+        ggml_tensor * build_condition(float progress, float budget);
+        ggml_tensor * build_layer(llm_graph_input_mem_hybrid * inp, ggml_tensor * cur, ggml_tensor * condition, int il);
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
+    };
+};
+
 struct llama_model_llama : public llama_model_base {
     llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

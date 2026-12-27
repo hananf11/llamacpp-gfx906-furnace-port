@@ -1042,6 +1042,8 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
+    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
+    virtual int layer_to_physical(int il) const { return il; }
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 
@@ -1094,6 +1096,9 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+    // optional, runs after all tensor data is loaded into backend buffers (skipped when no_alloc)
+    virtual void post_load_tensors() {}
 
 protected:
     llama_model_params params;
