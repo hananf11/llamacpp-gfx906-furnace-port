@@ -6948,6 +6948,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (gfxprof::enabled()) {
                     ggml_cuda_set_device(cuda_ctx->device);
                     hipStream_t s = cuda_ctx->stream();
+                    // Diagnostic only: sample actual FFN inputs outside the timed interval.
+                    if (node->op == GGML_OP_MUL_MAT && getenv("DORY2_SPARSITY") &&
+                            strstr(node->src[0]->name, "ffn_down.weight") != nullptr) {
+                        const ggml_tensor * x = node->src[1];
+                        if (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
+                            std::vector<float> values(ggml_nelements(x));
+                            CUDA_CHECK(cudaMemcpyAsync(values.data(), x->data, ggml_nbytes(x), cudaMemcpyDeviceToHost, s));
+                            CUDA_CHECK(cudaStreamSynchronize(s));
+                            size_t empty = 0;
+                            for (size_t j = 0; j + 32 <= values.size(); j += 32) {
+                                empty += std::count(values.begin()+j, values.begin()+j+32, 0.0f) == 32;
+                            }
+                            fprintf(stderr, "DORY_ZERO %s %zu %zu %zu\n", node->src[0]->name, values.size(),
+                                    (size_t) std::count(values.begin(), values.end(), 0.0f), empty);
+                        }
+                    }
                     hipEvent_t e0, e1;
                     (void) hipEventCreate(&e0);
                     (void) hipEventCreate(&e1);

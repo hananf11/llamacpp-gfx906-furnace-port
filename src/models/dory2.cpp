@@ -315,6 +315,7 @@ void llama_model_dory2::post_load_tensors() {
     }
 
     // virtual layer -> loop condition index (matches llama_model_dory2::graph::graph)
+    fold_norm = getenv("DORY2_FOLD_NORM") != nullptr;
     pre_cond.assign(n_virtual, {});
     for (int il = n_input; il < n_virtual; ++il) {
         uint32_t k = n_loops - 1;
@@ -324,7 +325,11 @@ void llama_model_dory2::post_load_tensors() {
         const auto & lc = cond[il];
         auto * c = c_vecs[k];
         const ggml_backend_buffer_type_t buft = get_buft(layers[il].attn_norm);
-        add_out(&pre_cond[il].scale, buft, with_offset(lin(lc.gamma, c), 1.0f), "dory2.pre.scale." + std::to_string(il));
+        auto * scale = with_offset(lin(lc.gamma, c), 1.0f);
+        if (fold_norm) {
+            scale = ggml_mul(gctx, scale, layers[il].attn_norm);
+        }
+        add_out(&pre_cond[il].scale, buft, scale, "dory2.pre.scale." + std::to_string(il));
         add_out(&pre_cond[il].beta,  buft, lin(lc.beta, c),                     "dory2.pre.beta."  + std::to_string(il));
         add_out(&pre_cond[il].gate,  buft, with_offset(lin(lc.gate, c), 1.0f),  "dory2.pre.gate."  + std::to_string(il));
         if (lc.adapter_down) {
@@ -452,6 +457,12 @@ llama_model_dory2::graph::graph(const llama_model_dory2 & model, const llm_graph
     cur = state;
     ggml_tensor * out_c = use_pre ? nullptr : conditions.back();
     for (uint32_t i = 0; i < model.n_output; ++i) {
+        // A final FFN has no state updates and never mixes token positions.
+        if (out_ids && n_outputs > 0 && n_outputs < n_tokens && i + 1 == model.n_output &&
+                model.pattern[model.physical[il]] == '-' && getenv("DORY2_EARLY_ROWS")) {
+            cur = ggml_get_rows(ctx0, cur, out_ids);
+            out_ids = nullptr;
+        }
         cur = build_layer(inp, cur, out_c, il++);
     }
     if (out_ids) {
@@ -468,12 +479,14 @@ ggml_tensor * llama_model_dory2::graph::build_layer(llm_graph_input_mem_hybrid *
     const auto & l = model.layers[il];
     const auto & c = model.cond[il];
     auto * residual = cur;
-    cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+
     ggml_tensor * gate = nullptr;
     const bool has_pre = (size_t) il < model.pre_cond.size() && model.pre_cond[il].scale != nullptr;
+    const bool folded = has_pre && model.fold_norm;
+    cur = build_norm(cur, folded ? model.pre_cond[il].scale : l.attn_norm, nullptr, LLM_NORM_RMS, il);
     if (has_pre) {
         const auto & pc = model.pre_cond[il];
-        cur = ggml_add(ctx0, ggml_mul(ctx0, cur, pc.scale), pc.beta);
+        cur = ggml_add(ctx0, folded ? cur : ggml_mul(ctx0, cur, pc.scale), pc.beta);
         gate = pc.gate;
         if (c.adapter_down) {
             auto * adapter = build_lora_mm(c.adapter_down, cur);
@@ -535,9 +548,11 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     auto * conv = build_conv_state(inp, conv_all, mixed, hparams.ssm_d_conv, cd, il);
     conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
+    const bool views = nt == 1 && ns == 1 && getenv("DORY2_VIEWS");
     const auto section = [&](int64_t dim, int64_t count, int64_t offset) {
-        return ggml_cont(ctx0, ggml_view_4d(ctx0, conv, dim, count, nt, ns,
-                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv)));
+        auto * slice = ggml_view_4d(ctx0, conv, dim, count, nt, ns,
+                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv));
+        return views && ggml_is_contiguous(slice) ? slice : ggml_cont(ctx0, slice);
     };
     v = ggml_reshape_4d(ctx0, section(vd, m, 0), sv, hv, m*nt, ns);
     k = ggml_reshape_4d(ctx0, section(kd, m, m*vd), sk, hk, m*nt, ns);
@@ -566,7 +581,7 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
     auto * dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), ns, state_all->nb[1], offset);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
-    out = ggml_cont_2d(ctx0, out, vd, n_tokens);
+    out = views && ggml_is_contiguous(out) ? ggml_reshape_2d(ctx0, out, vd, n_tokens) : ggml_cont_2d(ctx0, out, vd, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_reshape_3d(ctx0, out, vd/hk, hk, n_tokens);
     out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);

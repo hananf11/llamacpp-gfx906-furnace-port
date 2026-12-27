@@ -146,6 +146,7 @@ struct llama_model_dory2 : public llama_model_base {
     };
 
     // static loop-conditioning results (depend only on the loop index), computed once at load
+    bool fold_norm = false; // pre_cond.scale includes attn_norm when enabled
     struct pre_conditioning {
         ggml_tensor * scale = nullptr;        // 1 + gamma(c_k)
         ggml_tensor * beta = nullptr;         // beta(c_k)
