@@ -184,73 +184,75 @@ void llama_model_dory2::post_load_tensors() {
     if (!n_loops || !n_cond || !entry_norm || !cond_up.weight || !cond_down.weight) {
         return;
     }
-
-    // The CPU repack buffer type cannot be read back (get_tensor is null) and its data is not in GGUF layout,
-    // so if any conditioning weight lives there, keep the per-token graph path instead of crashing.
+    for (const auto & d : devices) {
+        if (d.is_meta) {
+            return;
+        }
+    }
+    // build_lora_mm would add a weight scale / Hadamard rotation on top of the plain matmul used below: keep the per-token path then
     {
-        std::vector<const ggml_tensor *> need = { cond_up.weight, cond_down.weight, entry_gamma.weight, entry_beta.weight,
-                                                  exit_gate.weight, input_mix.weight };
-        for (size_t il = 0; il < cond.size(); ++il) {
-            for (const linear * lin : { &cond[il].gamma, &cond[il].beta, &cond[il].gate, &cond[il].adapter_gate }) {
-                need.push_back(lin->weight);
+        std::vector<const ggml_tensor *> ws = { cond_up.weight, cond_down.weight, entry_gamma.weight, entry_beta.weight,
+                                                exit_gate.weight, input_mix.weight };
+        for (const auto & c : cond) {
+            for (const linear * l : { &c.gamma, &c.beta, &c.gate, &c.adapter_gate }) {
+                ws.push_back(l->weight);
             }
         }
-        for (const ggml_tensor * t : need) {
-            if (t && t->buffer && std::strstr(ggml_backend_buffer_name(t->buffer), "REPACK")) {
-                LLAMA_LOG_WARN("%s: conditioning weights are in a CPU repack buffer, not precomputing (use --no-repack to enable)\n", __func__);
+        for (const ggml_tensor * w : ws) {
+            if (w && (get_w_scale(w) || hdmd.rot.count(w))) {
                 return;
             }
         }
     }
 
-    auto read_f32 = [](const ggml_tensor * t) -> std::vector<float> {
-        GGML_ASSERT(t != nullptr && t->buffer != nullptr);
-        const size_t n = ggml_nelements(t);
-        const size_t nbytes = ggml_nbytes(t);
-        std::vector<uint8_t> raw(nbytes);
-        ggml_backend_tensor_get(t, raw.data(), 0, nbytes);
-        std::vector<float> out(n);
-        if (t->type == GGML_TYPE_F32) {
-            std::memcpy(out.data(), raw.data(), n * sizeof(float));
-        } else if (t->type == GGML_TYPE_BF16) {
-            const auto * src = reinterpret_cast<const ggml_bf16_t *>(raw.data());
-            for (size_t i = 0; i < n; ++i) {
-                out[i] = ggml_bf16_to_fp32(src[i]);
-            }
-        } else if (t->type == GGML_TYPE_F16) {
-            const auto * src = reinterpret_cast<const ggml_fp16_t *>(raw.data());
-            for (size_t i = 0; i < n; ++i) {
-                out[i] = ggml_fp16_to_fp32(src[i]);
-            }
-        } else if (const auto * traits = ggml_get_type_traits(t->type); traits && traits->to_float) {
-            // quantized (Q8_0, Q4_K, ...): the tensor is contiguous, so dequantize it in one go
-            traits->to_float(raw.data(), out.data(), (int64_t) n);
-        } else {
-            throw std::runtime_error("dory2 post_load_tensors: unsupported conditioning tensor type");
+    // The loop-conditioning vectors depend only on the loop index, never on the token. Evaluate them once, here, with the
+    // same ops the per-token graph would use, run on the backends that hold the weights. A graph (and not a read-back of the
+    // weights) because quantized weights may sit in a repacked buffer that cannot be read back (CPU repack, GCN repack).
+    std::vector<ggml_backend_t> backends;
+    bool has_cpu_dev = false;
+    for (const auto & d : devices) {
+        ggml_backend_t b = ggml_backend_dev_init(d.dev, nullptr);
+        if (b) {
+            backends.push_back(b);
+            has_cpu_dev |= ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
         }
-        return out;
-    };
-
-    auto eval_linear = [&](const linear & l, const std::vector<float> & x, float bias_offset = 0.0f) -> std::vector<float> {
-        const int64_t in_dim = l.weight->ne[0];
-        const int64_t out_dim = l.weight->ne[1];
-        GGML_ASSERT((int64_t) x.size() == in_dim);
-        GGML_ASSERT(ggml_nelements(l.bias) == out_dim);
-        const std::vector<float> w = read_f32(l.weight);
-        const std::vector<float> b = read_f32(l.bias);
-        std::vector<float> y(out_dim);
-        for (int64_t r = 0; r < out_dim; ++r) {
-            double acc = (double) b[r] + (double) bias_offset;
-            const float * row = w.data() + r * in_dim;
-            for (int64_t c = 0; c < in_dim; ++c) {
-                acc += (double) row[c] * (double) x[c];
-            }
-            y[r] = (float) acc;
+    }
+    if (!has_cpu_dev) {
+        if (ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)) {
+            backends.push_back(b);
         }
-        return y;
-    };
+    }
+    std::vector<ggml_backend_buffer_type_t> bufts;
+    for (ggml_backend_t b : backends) {
+        bufts.push_back(ggml_backend_get_default_buffer_type(b));
+    }
 
-    auto get_buft = [](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
+    constexpr size_t max_nodes = 16384;
+    ggml_init_params gparams = {
+        /*.mem_size   =*/ max_nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(max_nodes, false),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * gctx = ggml_init(gparams);
+    ggml_backend_sched_t sched = nullptr;
+    const auto cleanup = [&]() {
+        if (sched) {
+            ggml_backend_sched_free(sched);
+        }
+        if (gctx) {
+            ggml_free(gctx);
+        }
+        for (ggml_backend_t b : backends) {
+            ggml_backend_free(b);
+        }
+    };
+    if (!gctx || backends.empty()) {
+        cleanup();
+        return;
+    }
+    ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
+
+    const auto get_buft = [](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
         GGML_ASSERT(t != nullptr && t->buffer != nullptr);
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
         if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
@@ -261,62 +263,58 @@ void llama_model_dory2::post_load_tensors() {
         return buft;
     };
 
-    // Precompute c_vec[k] matching build_condition(progress, budget)
+    // same ops as graph::build_condition / build_linear (build_lora_mm without adapters is a plain mul_mat)
+    const auto lin = [&](const linear & l, ggml_tensor * x) {
+        return ggml_add(gctx, ggml_mul_mat(gctx, l.weight, x), l.bias);
+    };
+    const auto with_offset = [&](ggml_tensor * t, float offset) {
+        return offset == 0.0f ? t : ggml_scale_bias(gctx, t, 1.0f, offset);
+    };
     const int half = n_cond / 2;
     const float budget = float(std::min(n_loops, max_loops)) / max_loops;
-    std::vector<float> freq(half);
-    const float step = -std::log(100.0f) / float(half);
-    for (int i = 0; i < half; ++i) {
-        freq[i] = std::exp(float(i) * step);
-    }
-    auto make_embed = [&](float val, std::vector<float> & dst) {
-        for (int i = 0; i < half; ++i) {
-            dst.push_back(std::cos(100.0f * val * freq[i]));
-        }
-        for (int i = 0; i < half; ++i) {
-            dst.push_back(std::sin(100.0f * val * freq[i]));
-        }
+    auto * freq = ggml_exp(gctx, ggml_scale(gctx, ggml_arange(gctx, 0, half, 1), -logf(100.0f)/half));
+    const auto embed = [&](float value) {
+        auto * args = ggml_scale(gctx, freq, 100.0f*value);
+        return ggml_concat(gctx, ggml_cos(gctx, args), ggml_sin(gctx, args), 0);
     };
-
-    std::vector<std::vector<float>> c_vecs(n_loops);
+    std::vector<ggml_tensor *> c_vecs(n_loops);
     for (uint32_t k = 0; k < n_loops; ++k) {
-        const float progress = float(k + 1) / float(n_loops);
-        std::vector<float> emb;
-        emb.reserve(2 * n_cond);
-        make_embed(progress, emb);
-        make_embed(budget, emb);
-        std::vector<float> h = eval_linear(cond_up, emb);
-        for (float & v : h) {
-            v = v / (1.0f + std::exp(-v)); // SiLU
-        }
-        c_vecs[k] = eval_linear(cond_down, h);
+        auto * cur = ggml_concat(gctx, embed(float(k + 1)/n_loops), embed(budget), 0);
+        cur = lin(cond_up, cur);
+        c_vecs[k] = lin(cond_down, ggml_silu(gctx, cur));
     }
 
     struct pending_tensor {
         ggml_tensor ** dst = nullptr;
         ggml_backend_buffer_type_t buft = nullptr;
+        ggml_tensor * src = nullptr; // graph output
         std::vector<float> data;
         std::string name;
     };
     std::vector<pending_tensor> pending;
     const int n_virtual = (int) hparams.n_layer();
     pending.reserve(n_loops * 4 + (size_t) n_virtual * 4);
+    const auto add_out = [&](ggml_tensor ** dst, ggml_backend_buffer_type_t buft, ggml_tensor * src, std::string name) {
+        ggml_set_output(src);
+        ggml_build_forward_expand(gf, src);
+        pending.push_back({ dst, buft, src, {}, std::move(name) });
+    };
 
     pre_loop.assign(n_loops, {});
     const ggml_backend_buffer_type_t loop_buft = get_buft(entry_norm);
     for (uint32_t k = 0; k < n_loops; ++k) {
-        const auto & c = c_vecs[k];
+        auto * c = c_vecs[k];
         if (k > 0) {
-            pending.push_back({ &pre_loop[k].entry_scale, loop_buft, eval_linear(entry_gamma, c, 1.0f), "dory2.pre.entry_scale." + std::to_string(k) });
-            pending.push_back({ &pre_loop[k].entry_beta,  loop_buft, eval_linear(entry_beta,  c, 0.0f), "dory2.pre.entry_beta."  + std::to_string(k) });
+            add_out(&pre_loop[k].entry_scale, loop_buft, with_offset(lin(entry_gamma, c), 1.0f), "dory2.pre.entry_scale." + std::to_string(k));
+            add_out(&pre_loop[k].entry_beta,  loop_buft, lin(entry_beta, c),                     "dory2.pre.entry_beta."  + std::to_string(k));
             if (input_mixing) {
-                pending.push_back({ &pre_loop[k].input_mix, loop_buft, eval_linear(input_mix, c, 0.0f), "dory2.pre.input_mix." + std::to_string(k) });
+                add_out(&pre_loop[k].input_mix, loop_buft, lin(input_mix, c), "dory2.pre.input_mix." + std::to_string(k));
             }
         }
-        pending.push_back({ &pre_loop[k].exit_gate, loop_buft, eval_linear(exit_gate, c, k == 0 ? 1.0f : 0.0f), "dory2.pre.exit_gate." + std::to_string(k) });
+        add_out(&pre_loop[k].exit_gate, loop_buft, with_offset(lin(exit_gate, c), k == 0 ? 1.0f : 0.0f), "dory2.pre.exit_gate." + std::to_string(k));
     }
 
-    // Virtual layer -> loop condition index (matches llama_model_dory2::graph::graph)
+    // virtual layer -> loop condition index (matches llama_model_dory2::graph::graph)
     pre_cond.assign(n_virtual, {});
     for (int il = n_input; il < n_virtual; ++il) {
         uint32_t k = n_loops - 1;
@@ -324,15 +322,33 @@ void llama_model_dory2::post_load_tensors() {
             k = ((uint32_t) il - n_input) / n_recurrent;
         }
         const auto & lc = cond[il];
-        const auto & c = c_vecs[k];
+        auto * c = c_vecs[k];
         const ggml_backend_buffer_type_t buft = get_buft(layers[il].attn_norm);
-        pending.push_back({ &pre_cond[il].scale, buft, eval_linear(lc.gamma, c, 1.0f), "dory2.pre.scale." + std::to_string(il) });
-        pending.push_back({ &pre_cond[il].beta,  buft, eval_linear(lc.beta,  c, 0.0f), "dory2.pre.beta."  + std::to_string(il) });
-        pending.push_back({ &pre_cond[il].gate,  buft, eval_linear(lc.gate,  c, 1.0f), "dory2.pre.gate."  + std::to_string(il) });
+        add_out(&pre_cond[il].scale, buft, with_offset(lin(lc.gamma, c), 1.0f), "dory2.pre.scale." + std::to_string(il));
+        add_out(&pre_cond[il].beta,  buft, lin(lc.beta, c),                     "dory2.pre.beta."  + std::to_string(il));
+        add_out(&pre_cond[il].gate,  buft, with_offset(lin(lc.gate, c), 1.0f),  "dory2.pre.gate."  + std::to_string(il));
         if (lc.adapter_down) {
-            pending.push_back({ &pre_cond[il].adapter_gate, buft, eval_linear(lc.adapter_gate, c, 0.0f), "dory2.pre.adapter_gate." + std::to_string(il) });
+            add_out(&pre_cond[il].adapter_gate, buft, lin(lc.adapter_gate, c), "dory2.pre.adapter_gate." + std::to_string(il));
         }
     }
+
+    sched = ggml_backend_sched_new(backends.data(), bufts.data(), (int) backends.size(), max_nodes, false, false);
+    if (!sched || !ggml_backend_sched_alloc_graph(sched, gf) ||
+            ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_WARN("%s: could not evaluate the conditioning graph, not precomputing\n", __func__);
+        pre_loop.clear();
+        pre_cond.clear();
+        cleanup();
+        return;
+    }
+    for (auto & p : pending) {
+        p.data.resize(ggml_nelements(p.src));
+        ggml_backend_tensor_get(p.src, p.data.data(), 0, ggml_nbytes(p.src));
+    }
+    cleanup();
+    sched = nullptr;
+    gctx = nullptr;
+    backends.clear();
 
     std::map<ggml_backend_buffer_type_t, std::vector<pending_tensor *>> by_buft;
     for (auto & p : pending) {
